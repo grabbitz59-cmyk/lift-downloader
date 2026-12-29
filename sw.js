@@ -1,10 +1,11 @@
 /* Lift Загрузчик — service worker: офлайн-оболочка, без перехвата API и видео */
-var CACHE = 'liftdl-web-v2';
+var CACHE = 'liftdl-web-v3';
 var CORE = [
   './',
   './index.html',
   './style.css',
   './app.js',
+  './dash.js',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png'

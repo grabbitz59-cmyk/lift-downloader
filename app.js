@@ -10,6 +10,8 @@
   var TITLE_RE = /\btitle:\s*"((?:[^"\\]|\\.)*)"/;
   var DOWNLOAD_RE = /download:\s*"((?:[^"\\]|\\.)*)"/;
   var HLS_RE = /\bhls:\s*"([^"]+)"/;
+  var DASH_RE = /\bdash:\s*"([^"]+)"/;
+  var DASHA_RE = /\bdasha:\s*"([^"]+)"/;
   var AUDIO_NAMES_RE = /"names"\s*:\s*(\[[^\]]*\])/;
   var VIDEO_KEY_RE = /-(v\d+)\.m3u8/;
   var AUDIO_KEY_RE = /-(a\d+)\.m3u8/;
@@ -213,6 +215,8 @@
               duration: Number(ep.duration) || 0,
               url: appendSecret(dl, secret),
               hls: appendToken(ep.hls, secret),
+              dash: appendToken(ep.dash, secret),
+              dasha: appendToken(ep.dasha, secret),
               audioNames: (ep.audio && Array.isArray(ep.audio.names))
                 ? ep.audio.names.map(function (x) { return String(x == null ? '' : x); })
                 : [],
@@ -242,11 +246,15 @@
         var dl2 = decodeJs(dm[1]);
         if (dl2) {
           var hm2 = HLS_RE.exec(s);
+          var dm2 = DASH_RE.exec(s);
+          var dhm2 = DASHA_RE.exec(s);
           return {
             ok: true, series: false,
             downloadUrl: appendSecret(dl2, secret),
             title: title,
             hls: hm2 ? appendToken(decodeJs(hm2[1]), secret) : '',
+            dash: dm2 ? appendToken(decodeJs(dm2[1]), secret) : '',
+            dasha: dhm2 ? appendToken(decodeJs(dhm2[1]), secret) : '',
             audioNames: parseAudioNamesFromEmbed(s)
           };
         }
@@ -315,6 +323,8 @@
       seasons: [],
       downloadUrl: '',
       hls: '',
+      dash: '',
+      dasha: '',
       audioNames: []
     };
     if (info) {
@@ -335,7 +345,7 @@
     return {
       ok: true, type: 'direct', id: '', title: t,
       originalTitle: '', year: '', quality: '', poster: '',
-      description: '', pageUrl: '', seasons: [], downloadUrl: url, hls: '', audioNames: []
+      description: '', pageUrl: '', seasons: [], downloadUrl: url, hls: '', dash: '', dasha: '', audioNames: []
     };
   }
 
@@ -354,65 +364,129 @@
     }
   }
 
-  async function fetchOptions(hlsUrl, audioNames) {
+  function parseHlsOptions(text, names) {
+    var lines = String(text || '').split(/\r?\n/);
+    var videos = {};
+    var videoKeys = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.indexOf('#EXT-X-STREAM-INF:') !== 0) continue;
+      var rm = RESOLUTION_RE.exec(line);
+      var j = i + 1;
+      while (j < lines.length && (lines[j].trim() === '' || lines[j].charAt(0) === '#')) j++;
+      if (j >= lines.length || !rm) { i = j; continue; }
+      var km = VIDEO_KEY_RE.exec(lines[j]);
+      if (km && !videos[km[1]]) {
+        videos[km[1]] = {
+          mode: 'hls', format: 'mp4', key: km[1],
+          width: Number(rm[1]), height: Number(rm[2]), label: Number(rm[2]) + 'p'
+        };
+        videoKeys.push(km[1]);
+      }
+      i = j;
+    }
+    var audioKeys = [];
+    var mediaNames = {};
+    for (var k = 0; k < lines.length; k++) {
+      var ml = lines[k];
+      if (ml.indexOf('#EXT-X-MEDIA:') !== 0 || ml.indexOf('TYPE=AUDIO') === -1) continue;
+      var um = URI_ATTR_RE.exec(ml);
+      if (!um) continue;
+      var akm = AUDIO_KEY_RE.exec(um[1]);
+      if (!akm) continue;
+      var key = akm[1];
+      if (audioKeys.indexOf(key) === -1) audioKeys.push(key);
+      var nm = NAME_ATTR_RE.exec(ml);
+      if (nm && !mediaNames[key]) mediaNames[key] = nm[1];
+    }
+    var qualities = videoKeys.map(function (key) { return videos[key]; });
+    qualities.sort(function (a, b) {
+      if (b.height !== a.height) return b.height - a.height;
+      return b.width - a.width;
+    });
+    var audios = [];
+    audioKeys.forEach(function (key, idx) {
+      var label = names[idx] || mediaNames[key] || ('Озвучка ' + (idx + 1));
+      audios.push({ key: key, index: idx, label: label });
+    });
+    return { qualities: qualities, audios: audios };
+  }
+
+  async function fetchOptions(hlsUrl, dashUrl, dashaUrl, audioNames) {
     try {
-      if (!hlsUrl || !/^https:\/\//i.test(hlsUrl)) {
-        return { ok: false, qualities: [], audios: [] };
-      }
-      var host = new URL(hlsUrl).hostname.toLowerCase();
-      if (!(host === 'interkh.com' || /\.interkh\.com$/.test(host))) {
-        return { ok: false, qualities: [], audios: [] };
-      }
-      var h = await fetchText(hlsUrl, 1024 * 1024);
-      if (h.code !== 200 || !h.body) {
-        return { ok: false, qualities: [], audios: [], error: h.error || ('HTTP ' + h.code) };
-      }
       var names = Array.isArray(audioNames) ? audioNames.map(function (x) { return String(x == null ? '' : x); }) : [];
-      var lines = h.body.split(/\r?\n/);
-      var videos = {};
-      var videoKeys = [];
-      for (var i = 0; i < lines.length; i++) {
-        var line = lines[i];
-        if (line.indexOf('#EXT-X-STREAM-INF:') !== 0) continue;
-        var rm = RESOLUTION_RE.exec(line);
-        var j = i + 1;
-        while (j < lines.length && (lines[j].trim() === '' || lines[j].charAt(0) === '#')) j++;
-        if (j >= lines.length || !rm) { i = j; continue; }
-        var km = VIDEO_KEY_RE.exec(lines[j]);
-        if (km && !videos[km[1]]) {
-          videos[km[1]] = {
-            key: km[1], width: Number(rm[1]), height: Number(rm[2]), label: Number(rm[2]) + 'p'
-          };
-          videoKeys.push(km[1]);
-        }
-        i = j;
+      function hostOk(u) {
+        if (!u || !/^https:\/\//i.test(u)) return false;
+        try {
+          var h = new URL(u).hostname.toLowerCase();
+          return h === 'interkh.com' || /\.interkh\.com$/.test(h);
+        } catch (e) { return false; }
       }
-      var audioKeys = [];
-      var mediaNames = {};
-      for (var k = 0; k < lines.length; k++) {
-        var ml = lines[k];
-        if (ml.indexOf('#EXT-X-MEDIA:') !== 0 || ml.indexOf('TYPE=AUDIO') === -1) continue;
-        var um = URI_ATTR_RE.exec(ml);
-        if (!um) continue;
-        var akm = AUDIO_KEY_RE.exec(um[1]);
-        if (!akm) continue;
-        var key = akm[1];
-        if (audioKeys.indexOf(key) === -1) audioKeys.push(key);
-        var nm = NAME_ATTR_RE.exec(ml);
-        if (nm && !mediaNames[key]) mediaNames[key] = nm[1];
+      var useHls = hostOk(hlsUrl);
+      var useDash = hostOk(dashUrl) && !!window.LiftDash;
+      var useDasha = hostOk(dashaUrl) && !!window.LiftDash;
+      var results = await Promise.all([
+        useHls ? fetchText(hlsUrl, 1024 * 1024) : Promise.resolve(null),
+        useDash ? fetchText(dashUrl, 4 * 1024 * 1024) : Promise.resolve(null),
+        useDasha ? fetchText(dashaUrl, 4 * 1024 * 1024) : Promise.resolve(null)
+      ]);
+      var hls = { qualities: [], audios: [] };
+      if (results[0] && results[0].code === 200 && results[0].body) {
+        hls = parseHlsOptions(results[0].body, names);
       }
-      var qualities = videoKeys.map(function (key) { return videos[key]; });
-      qualities.sort(function (a, b) {
-        if (b.height !== a.height) return b.height - a.height;
-        return b.width - a.width;
-      });
+      var dash = { qualities: [], audios: [] };
+      if (useDash && results[1] && results[1].code === 200 && results[1].body) {
+        try {
+          var dopts = window.LiftDash.parseOptions(results[1].body, names, dashUrl);
+          if (dopts && dopts.ok) {
+            dash = dopts;
+            (dash.qualities || []).forEach(function (q) { q.manifest = 'dash'; });
+          }
+        } catch (e) { /* DASH unavailable: keep HLS */ }
+      }
+      var dasha = { qualities: [], audios: [] };
+      if (useDasha && results[2] && results[2].code === 200 && results[2].body) {
+        try {
+          var daopts = window.LiftDash.parseOptions(results[2].body, names, dashaUrl);
+          if (daopts && daopts.ok) {
+            dasha = daopts;
+            (dasha.qualities || []).forEach(function (q) { q.manifest = 'dasha'; });
+          }
+        } catch (e) { /* DASH AV1 unavailable */ }
+      }
+      var dashAll = dash.qualities || [];
+      var dashaAll = dasha.qualities || [];
+      var dashHigh = dashAll.filter(function (q) { return q.height >= 1080; });
+      var dashaHigh = dashaAll.filter(function (q) { return q.height >= 1080; });
+      var chosenDash;
+      if (dashHigh.length) chosenDash = dashHigh;
+      else if (dashaHigh.length) chosenDash = dashaHigh;
+      else if (dashAll.length) chosenDash = dashAll.slice();
+      else chosenDash = dashaAll.slice();
+      var qualities = chosenDash.slice();
+      (hls.qualities || []).forEach(function (q) { qualities.push(q); });
+      if (!qualities.length) {
+        (dash.qualities || []).concat(dasha.qualities || []).forEach(function (q) { qualities.push(q); });
+      }
+      if (!qualities.length) return { ok: false, qualities: [], audios: [] };
+
+      var audioSource = (hls.audios || []).length ? hls : ((dash.audios || []).length ? dash : dasha);
+      var count = Math.max((hls.audios || []).length, (dash.audios || []).length, (dasha.audios || []).length, names.length);
+      var hlsByIndex = {};
+      (hls.audios || []).forEach(function (a) { hlsByIndex[a.index] = a; });
+      var dashByIndex = {};
+      (audioSource.audios || []).forEach(function (a) { dashByIndex[a.index] = a.label; });
       var audios = [];
-      audioKeys.forEach(function (key, idx) {
-        var label = names[idx] || mediaNames[key] || ('Озвучка ' + (idx + 1));
-        if (String(label).toLowerCase() === 'delete') return;
-        audios.push({ key: key, label: label });
-      });
-      return { ok: true, qualities: qualities, audios: audios };
+      var hlsAudioKeys = [];
+      for (var i = 0; i < count; i++) {
+        var hlsA = hlsByIndex[i];
+        var label = (hlsA && hlsA.label) || dashByIndex[i] || names[i] || '';
+        if (!label) continue;
+        if (String(label).toLowerCase() === 'delete') continue;
+        audios.push({ index: i, label: label });
+        hlsAudioKeys[i] = hlsA ? hlsA.key : '';
+      }
+      return { ok: true, qualities: qualities, audios: audios, hlsAudioKeys: hlsAudioKeys };
     } catch (e) {
       return { ok: false, qualities: [], audios: [] };
     }
@@ -474,11 +548,15 @@
       out.seasons = parsed.seasons;
       out.downloadUrl = '';
       out.hls = '';
+      out.dash = '';
+      out.dasha = '';
       out.audioNames = [];
     } else {
       out.type = 'movie';
       out.downloadUrl = parsed.downloadUrl;
       out.hls = parsed.hls || '';
+      out.dash = parsed.dash || '';
+      out.dasha = parsed.dasha || '';
       out.audioNames = parsed.audioNames || [];
     }
     return out;
@@ -577,12 +655,28 @@
     toastTimer: null,
     optionsCache: {},
     optionsReqSeq: 0,
-    currentOptions: { qualities: [], audios: [] },
+    currentOptions: { qualities: [], audios: [], hlsAudioKeys: [] },
     selQuality: '',
-    selAudio: ''
+    selAudio: '',
+    pendingSelect: { season: null, episode: null, audio: null, quality: null }
   };
   var resolveSeq = 0;
   var deferredPrompt = null;
+  var dashJob = { active: false, controller: null };
+  var wakeLock = null;
+
+  async function acquireWakeLock() {
+    try {
+      if (navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+        wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch (e) { wakeLock = null; }
+  }
+
+  async function releaseWakeLock() {
+    try { if (wakeLock && typeof wakeLock.release === 'function') await wakeLock.release(); } catch (e) {}
+    wakeLock = null;
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -706,33 +800,24 @@
   }
 
   function demoOptions() {
-    if (demoState === 'series') {
-      return {
-        ok: true,
-        qualities: [
-          { key: 'v1', label: '720p', width: 1280, height: 720 },
-          { key: 'v2', label: '360p', width: 640, height: 360 }
-        ],
-        audios: [{ key: 'a1', label: 'Рус. Оригинальный' }]
-      };
-    }
+    var audios = demoState === 'series'
+      ? [{ index: 0, label: 'Рус. Оригинальный' }]
+      : [{ index: 0, label: 'Рус. Дублированный' }, { index: 1, label: 'Укр. Дубльований' }, { index: 2, label: 'Spanish Original' }];
     return {
       ok: true,
       qualities: [
-        { key: 'v1', label: '720p', width: 1280, height: 720 },
-        { key: 'v2', label: '360p', width: 640, height: 360 }
+        { mode: 'dash', key: 'dash:5', repId: '5', label: '1080p', width: 1920, height: 1080, format: 'webm', sizeEstimate: 6300000000 },
+        { mode: 'hls', key: 'v1', label: '720p', width: 1280, height: 720, format: 'mp4' },
+        { mode: 'hls', key: 'v2', label: '360p', width: 640, height: 360, format: 'mp4' }
       ],
-      audios: [
-        { key: 'a1', label: 'Рус. Дублированный' },
-        { key: 'a2', label: 'Укр. Дубльований' },
-        { key: 'a3', label: 'Spanish Original' }
-      ]
+      audios: audios,
+      hlsAudioKeys: audios.map(function (a, i) { return 'a' + (i + 1); })
     };
   }
 
-  function requestOptions(hlsUrl, audioNames) {
+  function requestOptions(hlsUrl, dashUrl, dashaUrl, audioNames) {
     if (isDemo) return Promise.resolve(demoOptions());
-    return LiftResolver.fetchOptions(hlsUrl, audioNames).catch(function () {
+    return LiftResolver.fetchOptions(hlsUrl, dashUrl, dashaUrl, audioNames).catch(function () {
       return { ok: false, qualities: [], audios: [] };
     });
   }
@@ -743,18 +828,26 @@
     if (res.type === 'series') {
       var ep = currentEpisode();
       if (!ep) return null;
-      return { hls: ep.hls || '', audioNames: normalizeNames(ep.audioNames) };
+      return { hls: ep.hls || '', dash: ep.dash || '', dasha: ep.dasha || '', audioNames: normalizeNames(ep.audioNames) };
     }
     if (res.type === 'movie') {
-      return { hls: res.hls || '', audioNames: normalizeNames(res.audioNames) };
+      return { hls: res.hls || '', dash: res.dash || '', dasha: res.dasha || '', audioNames: normalizeNames(res.audioNames) };
     }
     return null;
   }
 
+  function qualityOptionText(q) {
+    if (q.format === 'webm') {
+      return q.label + ' · WebM' + (q.codec === 'av1' ? ' (AV1)' : '') + (q.sizeEstimate ? ' · ~' + fmtBytes(q.sizeEstimate) : '');
+    }
+    return q.label + ' · MP4';
+  }
+
   function applyOptions(opts) {
     var qualities = (opts && Array.isArray(opts.qualities)) ? opts.qualities.filter(function (q) { return q && q.key; }) : [];
-    var audios = (opts && Array.isArray(opts.audios)) ? opts.audios.filter(function (a) { return a && a.key; }) : [];
-    state.currentOptions = { qualities: qualities, audios: audios };
+    var audios = (opts && Array.isArray(opts.audios)) ? opts.audios.filter(function (a) { return a && a.index != null; }) : [];
+    var hlsAudioKeys = (opts && Array.isArray(opts.hlsAudioKeys)) ? opts.hlsAudioKeys : [];
+    state.currentOptions = { qualities: qualities, audios: audios, hlsAudioKeys: hlsAudioKeys };
     var box = $('optionsBox');
     if (!qualities.length && !audios.length) {
       box.hidden = true;
@@ -773,7 +866,7 @@
       qualities.forEach(function (q) {
         var o = document.createElement('option');
         o.value = q.key;
-        o.textContent = q.label + (q.width && q.height ? ' · ' + q.width + '×' + q.height : '');
+        o.textContent = qualityOptionText(q);
         qs.appendChild(o);
       });
       state.selQuality = qualities[0].key;
@@ -788,15 +881,51 @@
       as.innerHTML = '';
       audios.forEach(function (a) {
         var o = document.createElement('option');
-        o.value = a.key;
-        o.textContent = a.label || a.key;
+        o.value = String(a.index);
+        o.textContent = a.label || ('Озвучка ' + (a.index + 1));
         as.appendChild(o);
       });
-      state.selAudio = audios[0].key;
+      state.selAudio = String(audios[0].index);
       as.value = state.selAudio;
     } else {
       aRow.hidden = true;
       state.selAudio = '';
+    }
+    if (state.pendingSelect) {
+      if (state.pendingSelect.audio != null) {
+        var wantA = Number(state.pendingSelect.audio);
+        var foundA = false;
+        for (var ai = 0; ai < audios.length; ai++) {
+          if (Number(audios[ai].index) === wantA) { foundA = true; break; }
+        }
+        if (foundA) {
+          state.selAudio = String(wantA);
+          $('audioSelect').value = state.selAudio;
+        }
+        state.pendingSelect.audio = null;
+      }
+      if (state.pendingSelect.quality != null && state.pendingSelect.quality !== '') {
+        var wantH = parseFloat(String(state.pendingSelect.quality).replace(/[^\d.]/g, ''));
+        var needWebm = String(state.pendingSelect.webm) === '1';
+        if (isFinite(wantH) && wantH > 0) {
+          var foundQ = null;
+          for (var qi = 0; qi < qualities.length; qi++) {
+            if (qualities[qi].height === wantH && (!needWebm || qualities[qi].format === 'webm')) { foundQ = qualities[qi]; break; }
+          }
+          if (!foundQ) {
+            for (var qj = 0; qj < qualities.length; qj++) {
+              if (qualities[qj].height >= wantH && (!needWebm || qualities[qj].format === 'webm')) { foundQ = qualities[qj]; break; }
+            }
+          }
+          if (foundQ) {
+            state.selQuality = foundQ.key;
+            $('qualitySelect').value = state.selQuality;
+          } else {
+            showToast(wantH + 'p для этого видео недоступно');
+          }
+        }
+        state.pendingSelect.quality = null;
+      }
     }
   }
 
@@ -804,14 +933,15 @@
     var seq = ++state.optionsReqSeq;
     state.selQuality = '';
     state.selAudio = '';
-    state.currentOptions = { qualities: [], audios: [] };
+    state.currentOptions = { qualities: [], audios: [], hlsAudioKeys: [] };
     var src = currentSource();
     var box = $('optionsBox');
-    if (!src || !src.hls) {
+    if (!src || (!src.hls && !src.dash && !src.dasha)) {
       box.hidden = true;
       return;
     }
-    var cached = state.optionsCache[src.hls];
+    var cacheKey = (src.hls || '') + '|' + (src.dash || '') + '|' + (src.dasha || '');
+    var cached = state.optionsCache[cacheKey];
     if (cached) {
       applyOptions(cached);
       return;
@@ -820,23 +950,41 @@
     $('optLoading').hidden = false;
     $('qualityRow').hidden = true;
     $('audioRow').hidden = true;
-    requestOptions(src.hls, src.audioNames).then(function (opts) {
+    requestOptions(src.hls, src.dash, src.dasha, src.audioNames).then(function (opts) {
       if (seq !== state.optionsReqSeq) return;
       if (!opts || !opts.ok) {
         box.hidden = true;
         return;
       }
-      state.optionsCache[src.hls] = opts;
+      state.optionsCache[cacheKey] = opts;
       applyOptions(opts);
     });
   }
 
-  function optionLabel(list, key) {
-    if (!key || !Array.isArray(list)) return '';
-    for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i].key === key) return list[i].label || '';
+  function selectedQualityOption() {
+    var qs = (state.currentOptions && state.currentOptions.qualities) || [];
+    for (var i = 0; i < qs.length; i++) {
+      if (qs[i] && qs[i].key === state.selQuality) return qs[i];
+    }
+    return qs.length ? qs[0] : null;
+  }
+
+  function selectedAudioIndex() {
+    var n = parseInt(state.selAudio, 10);
+    return isFinite(n) ? n : 0;
+  }
+
+  function audioLabelByIndex(idx) {
+    var as = (state.currentOptions && state.currentOptions.audios) || [];
+    for (var i = 0; i < as.length; i++) {
+      if (Number(as[i].index) === Number(idx)) return as[i].label || '';
     }
     return '';
+  }
+
+  function hlsAudioKeyFor(idx) {
+    var keys = (state.currentOptions && state.currentOptions.hlsAudioKeys) || [];
+    return keys[idx] || '';
   }
 
   function applyDownloadOptions(url, videoKey, audioKey) {
@@ -848,6 +996,117 @@
       return u.href;
     } catch (e) {
       return url;
+    }
+  }
+
+  /* ---------- 1080p WebM job UI ---------- */
+
+  function showJobBox(title, text) {
+    $('jobBox').hidden = false;
+    $('jobTitle').textContent = title || '1080p WebM';
+    $('jobPct').textContent = '0%';
+    $('jobFill').style.width = '0%';
+    var bar = $('jobFill').parentNode;
+    if (bar) bar.classList.add('indeterminate');
+    $('jobMeta').textContent = text || '';
+    $('jobMeta').classList.remove('error-text');
+    $('jobCancel').hidden = false;
+    $('jobClose').hidden = true;
+    try { $('jobBox').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
+  }
+
+  function updateJobBox(ev) {
+    if (!ev) return;
+    var pct = Math.max(0, Math.min(100, Number(ev.pct) || 0));
+    $('jobPct').textContent = pct + '%';
+    $('jobFill').style.width = pct + '%';
+    if (ev.text) $('jobMeta').textContent = ev.text;
+    var bar = $('jobFill').parentNode;
+    if (bar) {
+      if (ev.stage === 'prepare' || (ev.stage === 'download' && pct === 0)) bar.classList.add('indeterminate');
+      else bar.classList.remove('indeterminate');
+    }
+  }
+
+  function finishJobBox() {
+    $('jobPct').textContent = '100%';
+    $('jobFill').style.width = '100%';
+    var bar = $('jobFill').parentNode;
+    if (bar) bar.classList.remove('indeterminate');
+    $('jobMeta').textContent = 'Готово: файл сохранён';
+    $('jobCancel').hidden = true;
+    $('jobClose').hidden = false;
+    setTimeout(function () { if (!dashJob.active && !$('jobBox').hidden) $('jobBox').hidden = true; }, 6000);
+  }
+
+  function hideJobBox() {
+    $('jobBox').hidden = true;
+  }
+
+  async function startDashJob(params) {
+    if (!window.LiftDash) {
+      showToast('1080p-сборка недоступна: не загрузился модуль dash.js');
+      return;
+    }
+    if (dashJob.active) {
+      showToast('Дождитесь завершения текущей 1080p-сборки');
+      return;
+    }
+    var out;
+    try {
+      out = await LiftDash.pickOutput(params.filename);
+    } catch (e) {
+      if (e && e.userAborted) { showToast('Сохранение отменено'); return; }
+      showToast('Не удалось выбрать файл: ' + ((e && e.message) || e));
+      return;
+    }
+    if (dashJob.active) {
+      try { if (out && out.writable) await out.writable.abort(); } catch (e) {}
+      showToast('Дождитесь завершения текущей 1080p-сборки');
+      return;
+    }
+    var controller = new AbortController();
+    dashJob.active = true;
+    dashJob.controller = controller;
+    hideError();
+    showJobBox((params.qualityLabel || '1080p') + ' WebM', 'Подготовка ' + (params.qualityLabel || '1080p') + '…');
+    try { await acquireWakeLock(); } catch (e) {}
+    try {
+      await LiftDash.run({
+        dashUrl: params.dashUrl,
+        repId: params.repId,
+        audioIndex: params.audioIndex,
+        audioLabel: params.audioLabel,
+        signal: controller.signal,
+        onEvent: updateJobBox
+      }, out);
+      dashJob.active = false;
+      dashJob.controller = null;
+      await releaseWakeLock();
+      if (params.addHistory) {
+        addHistory({
+          id: 'h' + Date.now() + '_' + Math.floor(Math.random() * 100000),
+          title: params.title,
+          filename: params.filename,
+          quality: params.qualityLabel,
+          audio: params.audioLabel,
+          mode: 'dash',
+          dashUrl: params.dashUrl,
+          repId: params.repId,
+          audioIndex: params.audioIndex,
+          url: '',
+          createdAt: Date.now()
+        });
+      }
+      finishJobBox();
+      showToast(out.mode === 'fs' ? 'Сохранено: ' + params.filename : 'Файл передан в загрузки браузера');
+    } catch (e) {
+      dashJob.active = false;
+      dashJob.controller = null;
+      await releaseWakeLock();
+      hideJobBox();
+      if (e && e.name === 'AbortError') showToast('Отменено');
+      else showToast((e && e.message) ? e.message : 'Не удалось подготовить WebM');
     }
   }
 
@@ -920,6 +1179,27 @@
         sel.appendChild(opt);
       });
       sel.value = '0';
+      if (state.pendingSelect && state.pendingSelect.season != null && state.pendingSelect.episode != null) {
+        var wantS = String(state.pendingSelect.season);
+        var wantE = String(state.pendingSelect.episode);
+        for (var si = 0; si < data.seasons.length; si++) {
+          var se = data.seasons[si];
+          if (!se || String(se.season) !== wantS) continue;
+          var selEps = se.episodes || [];
+          for (var ei = 0; ei < selEps.length; ei++) {
+            if (String(selEps[ei].episode) === wantE) {
+              state.selectedSeasonIdx = si;
+              state.selectedEpIdx = ei;
+              state.seasonChoice[si] = ei;
+              break;
+            }
+          }
+          break;
+        }
+        state.pendingSelect.season = null;
+        state.pendingSelect.episode = null;
+        sel.value = String(state.selectedSeasonIdx);
+      }
       renderEpisodes();
     } else {
       seriesBox.hidden = true;
@@ -1048,7 +1328,9 @@
       var raw = localStorage.getItem(HISTORY_KEY);
       var arr = raw ? JSON.parse(raw) : [];
       if (Array.isArray(arr)) {
-        state.history = arr.filter(function (x) { return x && x.url && x.title; }).slice(0, 60);
+        state.history = arr.filter(function (x) {
+          return x && x.title && (x.url || (x.mode === 'dash' && x.dashUrl));
+        }).slice(0, 60);
       }
     } catch (e) { state.history = []; }
   }
@@ -1058,7 +1340,7 @@
   }
 
   function addHistory(item) {
-    state.history = state.history.filter(function (x) { return x.url !== item.url; });
+    state.history = state.history.filter(function (x) { return item.url ? x.url !== item.url : true; });
     state.history.unshift(item);
     if (state.history.length > 60) state.history = state.history.slice(0, 60);
     saveHistory();
@@ -1078,31 +1360,62 @@
     }
     var res = state.result;
     if (!res) return;
-    var url, title, fileBase;
+    var url = '';
+    var title, fileBase;
     var yearPart = res.year ? ' (' + res.year + ')' : '';
     if (res.type === 'series') {
       var season = res.seasons && res.seasons[state.selectedSeasonIdx];
       var ep = currentEpisode();
-      if (!season || !ep || !ep.url) {
+      if (!season || !ep) {
         showError('Не удалось найти ссылку на выбранную серию');
         return;
       }
       var code = ep.label || ('S' + pad2(season.season) + 'E' + pad2(ep.episode));
-      url = ep.url;
+      url = ep.url || '';
       title = res.title + yearPart + ' — ' + code;
       fileBase = res.title + yearPart + ' - ' + code;
     } else {
-      url = res.downloadUrl;
-      if (!url) {
-        showError('Не найдена ссылка на видео. Попробуйте разобрать ссылку заново');
-        return;
-      }
+      url = res.downloadUrl || '';
       title = res.title + yearPart;
       fileBase = title;
     }
-    var qLabel = optionLabel(state.currentOptions.qualities, state.selQuality);
-    var aLabel = optionLabel(state.currentOptions.audios, state.selAudio);
-    url = applyDownloadOptions(url, state.selQuality, state.selAudio);
+    var qOpt = selectedQualityOption();
+    var aIdx = selectedAudioIndex();
+    var qLabel = qOpt ? (qOpt.label || '') : '';
+    var aLabel = audioLabelByIndex(aIdx);
+
+    if (qOpt && qOpt.mode === 'dash') {
+      var src = currentSource();
+      var manifestUrl = '';
+      if (src) {
+        if (qOpt.manifest === 'dasha') manifestUrl = src.dasha || src.dash || '';
+        else manifestUrl = src.dash || src.dasha || '';
+      }
+      if (!manifestUrl) {
+        showError('Не удалось найти 1080p-манифест. Разберите ссылку заново');
+        return;
+      }
+      var webmBase = fileBase + (qLabel ? ' [' + qLabel + ']' : '');
+      var webmName = sanitizeFilename(webmBase) + '.webm';
+      var fullTitle = title + (qLabel ? ' · ' + qLabel : '') + (aLabel ? ' · ' + aLabel : '');
+      startDashJob({
+        dashUrl: manifestUrl,
+        repId: qOpt.repId,
+        audioIndex: aIdx,
+        qualityLabel: qLabel || '1080p',
+        audioLabel: aLabel,
+        filename: webmName,
+        title: fullTitle,
+        addHistory: true
+      });
+      return;
+    }
+
+    if (!url) {
+      showError('Не найдена ссылка на видео. Попробуйте разобрать ссылку заново');
+      return;
+    }
+    url = applyDownloadOptions(url, qOpt ? qOpt.key : '', hlsAudioKeyFor(aIdx));
     if (qLabel) {
       fileBase = fileBase + ' [' + qLabel + ']';
       title = title + ' · ' + qLabel;
@@ -1144,8 +1457,8 @@
       title.className = 'dl-title';
       title.textContent = d.title || 'Видео';
       var st = document.createElement('span');
-      st.className = 'dl-status st-downloading';
-      st.textContent = 'Браузер';
+      st.className = 'dl-status ' + (d.mode === 'dash' ? 'st-done' : 'st-downloading');
+      st.textContent = d.mode === 'dash' ? 'WebM' : 'Браузер';
       top.appendChild(title);
       top.appendChild(st);
       card.appendChild(top);
@@ -1168,7 +1481,7 @@
       when.className = 'history-time';
       var whenText = fmtWhen(d.createdAt);
       if (whenText) when.appendChild(document.createTextNode(whenText + ' · '));
-      when.appendChild(document.createTextNode('скачивание передано в браузер'));
+      when.appendChild(document.createTextNode(d.mode === 'dash' ? 'WebM собран в браузере' : 'скачивание передано в браузер'));
       card.appendChild(when);
 
       var actions = document.createElement('div');
@@ -1181,6 +1494,19 @@
       again.appendChild(document.createTextNode('Скачать снова'));
       again.addEventListener('click', function () {
         if (isDemo) { showToast('Это демо-режим — ссылка ненастоящая'); return; }
+        if (d.mode === 'dash' && d.dashUrl) {
+          startDashJob({
+            dashUrl: d.dashUrl,
+            repId: d.repId,
+            audioIndex: d.audioIndex || 0,
+            qualityLabel: d.quality || '1080p',
+            audioLabel: d.audio || '',
+            filename: d.filename || 'video.webm',
+            title: d.title || '1080p WebM',
+            addHistory: false
+          });
+          return;
+        }
         triggerBrowserDownload(d.url);
         showToast('Скачивание началось — прогресс в загрузках браузера');
       });
@@ -1256,7 +1582,10 @@
       description: 'Антонио — водитель скорой помощи, который после смерти жены остаётся один с двумя детьми. Однажды он случайно оказывается втянут в опасную историю, где чужие тайны становятся его собственными. Теперь ему предстоит решить, кому можно верить, и чем он готов пожертвовать ради семьи.',
       pageUrl: 'https://liftw.ws/details.html?id=95206',
       downloadUrl: 'https://dl.showvid.ws/x-px?demo=1', seasons: [],
-      hls: 'https://demo.interkh.com/master.m3u8', audioNames: ['Рус. Дублированный', 'Укр. Дубльований', 'Spanish Original']
+      hls: 'https://demo.interkh.com/master.m3u8',
+      dash: 'https://demo.interkh.com/manifest.mpd',
+      dasha: '',
+      audioNames: ['Рус. Дублированный', 'Укр. Дубльований', 'Spanish Original']
     };
   }
 
@@ -1273,6 +1602,8 @@
           duration: 1560 + (e % 4) * 95,
           url: 'https://dl.showvid.ws/x-px?demo=' + s + '-' + e,
           hls: 'https://demo.interkh.com/master.m3u8',
+          dash: 'https://demo.interkh.com/manifest.mpd',
+          dasha: '',
           audioNames: ['Рус. Оригинальный']
         });
       }
@@ -1287,7 +1618,7 @@
       description: 'Майские праздники с традиционными шашлыками на даче, куда две дочери приезжают со своими женихами. Их ждёт ссора во время подготовки к застолью, неожиданные признания, конфликт менталитетов и даже стрельба, но семья Пыжовых всё равно соберётся вместе.',
       pageUrl: 'https://liftw.ws/details.html?id=69653',
       downloadUrl: '', seasons: seasons,
-      hls: '', audioNames: []
+      hls: '', dash: '', dasha: '', audioNames: []
     };
   }
 
@@ -1296,12 +1627,12 @@
     var now = Date.now();
     if (demoState === 'series') {
       return [
-        { id: 'dh1', title: 'Праздники (2023) — S04E18 · 720p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E18 [720p].mp4', quality: '720p', audio: 'Рус. Оригинальный', url: 'https://dl.showvid.ws/x-px?demo=1', createdAt: now - 4 * 60 * 1000 },
+        { id: 'dh1', title: 'Праздники (2023) — S04E18 · 1080p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E18 [1080p].webm', quality: '1080p', audio: 'Рус. Оригинальный', mode: 'dash', dashUrl: 'https://demo.interkh.com/manifest.mpd', repId: '5', audioIndex: 0, url: '', createdAt: now - 4 * 60 * 1000 },
         { id: 'dh2', title: 'Праздники (2023) — S04E17 · 360p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E17 [360p].mp4', quality: '360p', audio: 'Рус. Оригинальный', url: 'https://dl.showvid.ws/x-px?demo=2', createdAt: now - 26 * 60 * 60 * 1000 }
       ];
     }
     return [
-      { id: 'dh1', title: 'От чужого имени (2026) · 720p · Рус. Дублированный', filename: 'От чужого имени (2026) [720p].mp4', quality: '720p', audio: 'Рус. Дублированный', url: 'https://dl.showvid.ws/x-px?demo=1', createdAt: now - 8 * 60 * 1000 }
+      { id: 'dh1', title: 'От чужого имени (2026) · 1080p · Рус. Дублированный', filename: 'От чужого имени (2026) [1080p].webm', quality: '1080p', audio: 'Рус. Дублированный', mode: 'dash', dashUrl: 'https://demo.interkh.com/manifest.mpd', repId: '5', audioIndex: 0, url: '', createdAt: now - 8 * 60 * 1000 }
     ];
   }
 
@@ -1356,6 +1687,10 @@
       window.open(res.pageUrl, '_blank', 'noopener');
     });
     $('clearHistoryBtn').addEventListener('click', clearHistory);
+    $('jobCancel').addEventListener('click', function () {
+      if (dashJob.active && dashJob.controller) dashJob.controller.abort();
+    });
+    $('jobClose').addEventListener('click', hideJobBox);
     $('installBtn').addEventListener('click', function () {
       if (!deferredPrompt) return;
       deferredPrompt.prompt();
@@ -1369,6 +1704,13 @@
 
     window.addEventListener('resize', function () {
       if (state.result && !state.descExpanded) checkDescOverflow();
+    });
+    window.addEventListener('beforeunload', function (e) {
+      if (dashJob.active) {
+        e.preventDefault();
+        e.returnValue = '';
+        return '';
+      }
     });
 
     window.addEventListener('beforeinstallprompt', function (e) {
@@ -1384,9 +1726,16 @@
     if (isDemo) {
       demoInit();
     } else {
-      // PWA share target / ?url= or ?text= prefill
+      // PWA share target / ?url= or ?text= prefill (+ optional season/episode/audio/quality)
       try {
         var params = new URLSearchParams(location.search);
+        state.pendingSelect = {
+          season: params.get('season'),
+          episode: params.get('episode'),
+          audio: params.get('audio'),
+          quality: params.get('quality'),
+          webm: params.get('webm')
+        };
         var shared = params.get('url') || params.get('text');
         if (shared && /liftw?\.ws|lift3\.ws|liftapp\.ink|showvid\.ws/i.test(shared)) {
           prefillInput(shared, true);

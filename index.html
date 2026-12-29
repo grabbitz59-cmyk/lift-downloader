@@ -167,7 +167,20 @@
         <span id="resDuration" class="res-duration"></span>
         <button id="resOpenSite" class="text-btn" type="button" hidden>Страница на сайте ›</button>
       </div>
-      <div class="limit-note">Сервис Lift разрешает не более 4 скачиваний в день</div>
+      <div class="limit-note">MP4 (720p/360p) — до 4 скачиваний в день; 1080p WebM собирается напрямую и без этого лимита</div>
+    </div>
+
+    <div id="jobBox" class="job-box" hidden>
+      <div class="job-top">
+        <span id="jobTitle" class="job-title">Подготовка 1080p…</span>
+        <span id="jobPct" class="job-pct">0%</span>
+      </div>
+      <div class="progress"><div id="jobFill" class="progress-fill"></div></div>
+      <div id="jobMeta" class="dl-meta"></div>
+      <div class="dl-actions">
+        <button id="jobCancel" class="dl-btn danger" type="button">Отменить</button>
+        <button id="jobClose" class="dl-btn" type="button" hidden>Скрыть</button>
+      </div>
     </div>
   </section>
 
@@ -207,6 +220,7 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+<script src="dash.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
