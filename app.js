@@ -927,6 +927,7 @@
         state.pendingSelect.quality = null;
       }
     }
+    updateDownloadLabel();
   }
 
   function refreshOptions() {
@@ -1283,6 +1284,9 @@
   function updateDownloadLabel() {
     var res = state.result;
     if (!res) return;
+    var q = selectedQualityOption();
+    var isWebm = !!(q && q.mode === 'dash');
+    var qLabel = q ? (q.label || '') : '';
     var label = 'Скачать · MP4';
     var duration = '';
     if (res.type === 'series') {
@@ -1290,10 +1294,13 @@
       var ep = currentEpisode();
       var s = season ? season.season : '';
       var code = ep ? (ep.label || ('S' + pad2(s) + 'E' + pad2(ep.episode))) : '';
-      label = code ? ('Скачать · ' + code) : 'Скачать серию · MP4';
+      if (isWebm) label = code ? ('Скачать ' + qLabel + ' WebM · ' + code) : ('Скачать ' + qLabel + ' WebM');
+      else label = code ? ('Скачать · ' + code) : 'Скачать серию · MP4';
       if (ep && ep.duration) duration = fmtDuration(ep.duration);
     } else if (res.type === 'direct') {
       label = 'Скачать видео · MP4';
+    } else if (isWebm) {
+      label = 'Скачать ' + qLabel + ' · WebM';
     } else {
       label = 'Скачать фильм · MP4';
     }
@@ -1676,7 +1683,10 @@
       window.open('https://liftw.ws/', '_blank', 'noopener');
     });
     $('descMore').addEventListener('click', toggleDesc);
-    $('qualitySelect').addEventListener('change', function () { state.selQuality = $('qualitySelect').value; });
+    $('qualitySelect').addEventListener('change', function () {
+      state.selQuality = $('qualitySelect').value;
+      updateDownloadLabel();
+    });
     $('audioSelect').addEventListener('change', function () { state.selAudio = $('audioSelect').value; });
     $('seasonSelect').addEventListener('change', onSeasonChange);
     $('downloadBtn').addEventListener('click', onDownloadClick);
