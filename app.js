@@ -906,22 +906,28 @@
       }
       if (state.pendingSelect.quality != null && state.pendingSelect.quality !== '') {
         var wantH = parseFloat(String(state.pendingSelect.quality).replace(/[^\d.]/g, ''));
-        var needWebm = String(state.pendingSelect.webm) === '1';
+        var wantFormat = state.pendingSelect.format ? String(state.pendingSelect.format).toLowerCase() : '';
+        if (!wantFormat && String(state.pendingSelect.webm) === '1') wantFormat = 'webm';
+        function matchFormat(q) {
+          if (wantFormat === 'webm') return q.format === 'webm';
+          if (wantFormat === 'mp4') return q.format === 'mp4';
+          return true;
+        }
         if (isFinite(wantH) && wantH > 0) {
           var foundQ = null;
           for (var qi = 0; qi < qualities.length; qi++) {
-            if (qualities[qi].height === wantH && (!needWebm || qualities[qi].format === 'webm')) { foundQ = qualities[qi]; break; }
+            if (qualities[qi].height === wantH && matchFormat(qualities[qi])) { foundQ = qualities[qi]; break; }
           }
           if (!foundQ) {
             for (var qj = 0; qj < qualities.length; qj++) {
-              if (qualities[qj].height >= wantH && (!needWebm || qualities[qj].format === 'webm')) { foundQ = qualities[qj]; break; }
+              if (qualities[qj].height >= wantH && matchFormat(qualities[qj])) { foundQ = qualities[qj]; break; }
             }
           }
           if (foundQ) {
             state.selQuality = foundQ.key;
             $('qualitySelect').value = state.selQuality;
           } else {
-            showToast(wantH + 'p для этого видео недоступно');
+            showToast(wantH + 'p' + (wantFormat ? ' ' + wantFormat.toUpperCase() : '') + ' для этого видео недоступно');
           }
         }
         state.pendingSelect.quality = null;
@@ -1044,13 +1050,13 @@
     $('jobBox').hidden = true;
   }
 
-  async function startDashJob(params) {
+  async function startLocalJob(params) {
     if (!window.LiftDash) {
-      showToast('1080p-сборка недоступна: не загрузился модуль dash.js');
+      showToast('Сборка недоступна: не загрузился модуль dash.js');
       return;
     }
     if (dashJob.active) {
-      showToast('Дождитесь завершения текущей 1080p-сборки');
+      showToast('Дождитесь завершения текущей сборки');
       return;
     }
     var out;
@@ -1063,41 +1069,62 @@
     }
     if (dashJob.active) {
       try { if (out && out.writable) await out.writable.abort(); } catch (e) {}
-      showToast('Дождитесь завершения текущей 1080p-сборки');
+      showToast('Дождитесь завершения текущей сборки');
       return;
     }
+    var isHls = params.kind === 'hls';
     var controller = new AbortController();
     dashJob.active = true;
     dashJob.controller = controller;
     hideError();
-    showJobBox((params.qualityLabel || '1080p') + ' WebM', 'Подготовка ' + (params.qualityLabel || '1080p') + '…');
+    var titleLabel = (params.qualityLabel || (isHls ? 'MP4' : '1080p')) + (isHls ? ' MP4' : ' WebM');
+    showJobBox(titleLabel, 'Подготовка ' + (params.qualityLabel || '') + '…');
     try { await acquireWakeLock(); } catch (e) {}
     try {
-      await LiftDash.run({
-        dashUrl: params.dashUrl,
-        repId: params.repId,
-        audioIndex: params.audioIndex,
-        audioLabel: params.audioLabel,
-        signal: controller.signal,
-        onEvent: updateJobBox
-      }, out);
+      if (isHls) {
+        await LiftDash.runHls({
+          hlsUrl: params.hlsUrl,
+          videoKey: params.videoKey,
+          audioKey: params.audioKey,
+          qualityLabel: params.qualityLabel,
+          audioLabel: params.audioLabel,
+          signal: controller.signal,
+          onEvent: updateJobBox
+        }, out);
+      } else {
+        await LiftDash.run({
+          dashUrl: params.dashUrl,
+          repId: params.repId,
+          audioIndex: params.audioIndex,
+          audioLabel: params.audioLabel,
+          signal: controller.signal,
+          onEvent: updateJobBox
+        }, out);
+      }
       dashJob.active = false;
       dashJob.controller = null;
       await releaseWakeLock();
       if (params.addHistory) {
-        addHistory({
+        var item = {
           id: 'h' + Date.now() + '_' + Math.floor(Math.random() * 100000),
           title: params.title,
           filename: params.filename,
           quality: params.qualityLabel,
           audio: params.audioLabel,
-          mode: 'dash',
-          dashUrl: params.dashUrl,
-          repId: params.repId,
-          audioIndex: params.audioIndex,
+          mode: isHls ? 'hls' : 'dash',
           url: '',
           createdAt: Date.now()
-        });
+        };
+        if (isHls) {
+          item.hlsUrl = params.hlsUrl;
+          item.videoKey = params.videoKey;
+          item.audioKey = params.audioKey || '';
+        } else {
+          item.dashUrl = params.dashUrl;
+          item.repId = params.repId;
+          item.audioIndex = params.audioIndex;
+        }
+        addHistory(item);
       }
       finishJobBox();
       showToast(out.mode === 'fs' ? 'Сохранено: ' + params.filename : 'Файл передан в загрузки браузера');
@@ -1107,7 +1134,7 @@
       await releaseWakeLock();
       hideJobBox();
       if (e && e.name === 'AbortError') showToast('Отменено');
-      else showToast((e && e.message) ? e.message : 'Не удалось подготовить WebM');
+      else showToast((e && e.message) ? e.message : 'Не удалось подготовить файл');
     }
   }
 
@@ -1295,12 +1322,15 @@
       var s = season ? season.season : '';
       var code = ep ? (ep.label || ('S' + pad2(s) + 'E' + pad2(ep.episode))) : '';
       if (isWebm) label = code ? ('Скачать ' + qLabel + ' WebM · ' + code) : ('Скачать ' + qLabel + ' WebM');
+      else if (q) label = code ? ('Скачать ' + qLabel + ' MP4 · ' + code) : ('Скачать ' + qLabel + ' MP4');
       else label = code ? ('Скачать · ' + code) : 'Скачать серию · MP4';
       if (ep && ep.duration) duration = fmtDuration(ep.duration);
     } else if (res.type === 'direct') {
       label = 'Скачать видео · MP4';
     } else if (isWebm) {
       label = 'Скачать ' + qLabel + ' · WebM';
+    } else if (q) {
+      label = 'Скачать ' + qLabel + ' · MP4';
     } else {
       label = 'Скачать фильм · MP4';
     }
@@ -1336,7 +1366,7 @@
       var arr = raw ? JSON.parse(raw) : [];
       if (Array.isArray(arr)) {
         state.history = arr.filter(function (x) {
-          return x && x.title && (x.url || (x.mode === 'dash' && x.dashUrl));
+          return x && x.title && (x.url || (x.mode === 'dash' && x.dashUrl) || (x.mode === 'hls' && x.hlsUrl));
         }).slice(0, 60);
       }
     } catch (e) { state.history = []; }
@@ -1405,7 +1435,8 @@
       var webmBase = fileBase + (qLabel ? ' [' + qLabel + ']' : '');
       var webmName = sanitizeFilename(webmBase) + '.webm';
       var fullTitle = title + (qLabel ? ' · ' + qLabel : '') + (aLabel ? ' · ' + aLabel : '');
-      startDashJob({
+      startLocalJob({
+        kind: 'dash',
         dashUrl: manifestUrl,
         repId: qOpt.repId,
         audioIndex: aIdx,
@@ -1418,11 +1449,33 @@
       return;
     }
 
+    if (qOpt && qOpt.mode === 'hls') {
+      var srcH = currentSource();
+      if (!srcH || !srcH.hls) {
+        showError('Не удалось найти HLS-плейлист. Разберите ссылку заново');
+        return;
+      }
+      var mp4Base = fileBase + (qLabel ? ' [' + qLabel + ']' : '');
+      var mp4Name = sanitizeFilename(mp4Base) + '.mp4';
+      var mp4Title = title + (qLabel ? ' · ' + qLabel : '') + (aLabel ? ' · ' + aLabel : '');
+      startLocalJob({
+        kind: 'hls',
+        hlsUrl: srcH.hls,
+        videoKey: qOpt.key,
+        audioKey: hlsAudioKeyFor(aIdx),
+        qualityLabel: qLabel || 'MP4',
+        audioLabel: aLabel,
+        filename: mp4Name,
+        title: mp4Title,
+        addHistory: true
+      });
+      return;
+    }
+
     if (!url) {
       showError('Не найдена ссылка на видео. Попробуйте разобрать ссылку заново');
       return;
     }
-    url = applyDownloadOptions(url, qOpt ? qOpt.key : '', hlsAudioKeyFor(aIdx));
     if (qLabel) {
       fileBase = fileBase + ' [' + qLabel + ']';
       title = title + ' · ' + qLabel;
@@ -1463,9 +1516,10 @@
       var title = document.createElement('div');
       title.className = 'dl-title';
       title.textContent = d.title || 'Видео';
+      var isLocal = d.mode === 'dash' || d.mode === 'hls';
       var st = document.createElement('span');
-      st.className = 'dl-status ' + (d.mode === 'dash' ? 'st-done' : 'st-downloading');
-      st.textContent = d.mode === 'dash' ? 'WebM' : 'Браузер';
+      st.className = 'dl-status ' + (isLocal ? 'st-done' : 'st-downloading');
+      st.textContent = d.mode === 'dash' ? 'WebM' : (d.mode === 'hls' ? 'MP4' : 'Браузер');
       top.appendChild(title);
       top.appendChild(st);
       card.appendChild(top);
@@ -1488,7 +1542,7 @@
       when.className = 'history-time';
       var whenText = fmtWhen(d.createdAt);
       if (whenText) when.appendChild(document.createTextNode(whenText + ' · '));
-      when.appendChild(document.createTextNode(d.mode === 'dash' ? 'WebM собран в браузере' : 'скачивание передано в браузер'));
+      when.appendChild(document.createTextNode(d.mode === 'dash' ? 'WebM собран в браузере' : (d.mode === 'hls' ? 'MP4 собран в браузере' : 'скачивание передано в браузер')));
       card.appendChild(when);
 
       var actions = document.createElement('div');
@@ -1501,15 +1555,20 @@
       again.appendChild(document.createTextNode('Скачать снова'));
       again.addEventListener('click', function () {
         if (isDemo) { showToast('Это демо-режим — ссылка ненастоящая'); return; }
-        if (d.mode === 'dash' && d.dashUrl) {
-          startDashJob({
+        if ((d.mode === 'dash' && d.dashUrl) || (d.mode === 'hls' && d.hlsUrl)) {
+          var isHlsItem = d.mode === 'hls';
+          startLocalJob({
+            kind: isHlsItem ? 'hls' : 'dash',
             dashUrl: d.dashUrl,
             repId: d.repId,
             audioIndex: d.audioIndex || 0,
-            qualityLabel: d.quality || '1080p',
+            hlsUrl: d.hlsUrl,
+            videoKey: d.videoKey,
+            audioKey: d.audioKey || '',
+            qualityLabel: d.quality || (isHlsItem ? 'MP4' : '1080p'),
             audioLabel: d.audio || '',
-            filename: d.filename || 'video.webm',
-            title: d.title || '1080p WebM',
+            filename: d.filename || (isHlsItem ? 'video.mp4' : 'video.webm'),
+            title: d.title || 'Видео',
             addHistory: false
           });
           return;
@@ -1635,7 +1694,7 @@
     if (demoState === 'series') {
       return [
         { id: 'dh1', title: 'Праздники (2023) — S04E18 · 1080p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E18 [1080p].webm', quality: '1080p', audio: 'Рус. Оригинальный', mode: 'dash', dashUrl: 'https://demo.interkh.com/manifest.mpd', repId: '5', audioIndex: 0, url: '', createdAt: now - 4 * 60 * 1000 },
-        { id: 'dh2', title: 'Праздники (2023) — S04E17 · 360p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E17 [360p].mp4', quality: '360p', audio: 'Рус. Оригинальный', url: 'https://dl.showvid.ws/x-px?demo=2', createdAt: now - 26 * 60 * 60 * 1000 }
+        { id: 'dh2', title: 'Праздники (2023) — S04E17 · 360p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E17 [360p].mp4', quality: '360p', audio: 'Рус. Оригинальный', mode: 'hls', hlsUrl: 'https://demo.interkh.com/master.m3u8', videoKey: 'v2', audioKey: 'a1', url: '', createdAt: now - 26 * 60 * 60 * 1000 }
       ];
     }
     return [
@@ -1744,7 +1803,8 @@
           episode: params.get('episode'),
           audio: params.get('audio'),
           quality: params.get('quality'),
-          webm: params.get('webm')
+          webm: params.get('webm'),
+          format: params.get('format')
         };
         var shared = params.get('url') || params.get('text');
         if (shared && /liftw?\.ws|lift3\.ws|liftapp\.ink|showvid\.ws/i.test(shared)) {

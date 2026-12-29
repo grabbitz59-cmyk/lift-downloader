@@ -554,11 +554,251 @@
     }
   }
 
+  /* ------------------------------------------------------------ HLS -> MP4 pipeline */
+
+  function parseHlsAttrs(str) {
+    var out = {};
+    var re = /([A-Z0-9-]+)=("[^"]*"|[^,]*)/g;
+    var m;
+    while ((m = re.exec(str))) {
+      var v = m[2];
+      if (v.charAt(0) === '"') v = v.slice(1, -1);
+      out[m[1]] = v;
+    }
+    return out;
+  }
+
+  function parseHlsMaster(text, masterUrl) {
+    var lines = String(text || '').split(/\r?\n/);
+    var variants = [];
+    var audios = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (line.indexOf('#EXT-X-STREAM-INF:') === 0) {
+        var attrs = parseHlsAttrs(line.slice('#EXT-X-STREAM-INF:'.length));
+        var j = i + 1;
+        while (j < lines.length && (!lines[j].trim() || lines[j].trim().charAt(0) === '#')) j++;
+        if (j < lines.length) {
+          var uri = lines[j].trim();
+          var url = new URL(uri, masterUrl).href;
+          var km = /-(v\d+)\.m3u8/.exec(url) || /-(v\d+)\.m3u8/.exec(uri);
+          var key = km ? km[1] : ('v' + (variants.length + 1));
+          var res = /(\d+)x(\d+)/.exec(attrs.RESOLUTION || '');
+          variants.push({
+            key: key,
+            url: url,
+            width: res ? Number(res[1]) : 0,
+            height: res ? Number(res[2]) : 0,
+            bandwidth: Number(attrs.BANDWIDTH || attrs['AVERAGE-BANDWIDTH'] || 0)
+          });
+          i = j;
+        }
+      } else if (line.indexOf('#EXT-X-MEDIA:') === 0) {
+        var a = parseHlsAttrs(line.slice('#EXT-X-MEDIA:'.length));
+        if (a.TYPE === 'AUDIO' && a.URI) {
+          var aurl = new URL(a.URI, masterUrl).href;
+          var akm = /-(a\d+)\.m3u8/.exec(aurl) || /-(a\d+)\.m3u8/.exec(a.URI);
+          audios.push({
+            key: akm ? akm[1] : ('a' + (audios.length + 1)),
+            url: aurl,
+            name: a.NAME || ''
+          });
+        }
+      }
+    }
+    return { variants: variants, audios: audios };
+  }
+
+  function parseHlsMedia(text, playlistUrl) {
+    var lines = String(text || '').split(/\r?\n/);
+    var urls = [];
+    var duration = 0;
+    var encrypted = false;
+    var pending = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line) continue;
+      if (line.indexOf('#EXT-X-KEY:') === 0) {
+        var k = parseHlsAttrs(line.slice('#EXT-X-KEY:'.length));
+        if (k.METHOD && k.METHOD !== 'NONE') encrypted = true;
+      } else if (line.indexOf('#EXTINF:') === 0) {
+        var d = parseFloat(line.slice('#EXTINF:'.length).split(',')[0]);
+        if (isFinite(d)) duration += d;
+        pending = true;
+      } else if (line.charAt(0) !== '#') {
+        if (pending) {
+          urls.push(new URL(line, playlistUrl).href);
+          pending = false;
+        }
+      }
+    }
+    return { urls: urls, duration: duration, encrypted: encrypted };
+  }
+
+  async function runHls(job, out) {
+    var signal = job.signal;
+    var emit = typeof job.onEvent === 'function' ? job.onEvent : function () {};
+    var root = await getRoot();
+    var output = null;
+    var vin = null;
+    var ain = null;
+
+    try {
+      await clearTempDir(root);
+      var dir = await root.getDirectoryHandle(OPFS_TMP, { create: true });
+
+      emit({ stage: 'prepare', pct: 0, text: 'Читаем HLS-плейлист…' });
+      var masterText = await fetchMpdText(job.hlsUrl, signal);
+      var master = parseHlsMaster(masterText, job.hlsUrl);
+      var variant = null;
+      for (var i = 0; i < master.variants.length; i++) {
+        if (String(master.variants[i].key) === String(job.videoKey)) { variant = master.variants[i]; break; }
+      }
+      if (!variant) throw new Error('В HLS-плейлисте не найдено выбранное качество');
+      var audio = null;
+      if (job.audioKey) {
+        for (var j = 0; j < master.audios.length; j++) {
+          if (String(master.audios[j].key) === String(job.audioKey)) { audio = master.audios[j]; break; }
+        }
+        if (!audio && master.audios.length) audio = master.audios[0];
+      }
+
+      var mediaTexts = await Promise.all([
+        fetchMpdText(variant.url, signal),
+        audio ? fetchMpdText(audio.url, signal) : Promise.resolve(null)
+      ]);
+      var vMedia = parseHlsMedia(mediaTexts[0], variant.url);
+      if (vMedia.encrypted) throw new Error('Зашифрованный HLS не поддерживается');
+      var aMedia = audio && mediaTexts[1] ? parseHlsMedia(mediaTexts[1], audio.url) : { urls: [], duration: 0, encrypted: false };
+      if (aMedia.encrypted) throw new Error('Зашифрованный HLS не поддерживается');
+
+      var vSeg = { initUrl: '', urls: vMedia.urls.slice() };
+      var aSeg = { initUrl: '', urls: aMedia.urls.slice() };
+      var limits = window.__liftTestMaxSegments || {};
+      if (Number(limits.video) > 0) vSeg.urls = vSeg.urls.slice(0, Number(limits.video));
+      if (Number(limits.audio) > 0) aSeg.urls = aSeg.urls.slice(0, Number(limits.audio));
+      if (!vSeg.urls.length) throw new Error('В HLS-плейлисте нет сегментов видео');
+
+      try {
+        if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+          var totalDur = Math.max(vMedia.duration, aMedia.duration);
+          var need = variant.bandwidth > 0 && totalDur > 0 ? (variant.bandwidth * totalDur / 8 * 0.9) : 0;
+          if (Number(limits.video) > 0) need = Math.min(need, 120 * 1024 * 1024);
+          if (out && out.mode === 'opfs') need *= 2;
+          if (need > 0) {
+            var est = await navigator.storage.estimate();
+            var left = (est.quota || 0) - (est.usage || 0);
+            if (est.quota && need > left * 0.9) {
+              var spaceErr = new Error('Недостаточно места в хранилище браузера для MP4: нужно ≈ ' + fmtBytes(need) + ', доступно ≈ ' + fmtBytes(Math.max(0, left)) + '. Освободите место и попробуйте снова');
+              spaceErr.noSpace = true;
+              throw spaceErr;
+            }
+          }
+        }
+      } catch (se) {
+        if (se && se.noSpace) throw se;
+      }
+
+      var vTotal = vSeg.urls.length;
+      var aTotal = aSeg.urls.length;
+      var vDone = 0, aDone = 0, vBytes = 0, aBytes = 0, lastEmit = 0;
+      function emitDownload(force) {
+        var now = Date.now();
+        if (!force && now - lastEmit < 250) return;
+        lastEmit = now;
+        var done = vDone + aDone;
+        var total = vTotal + aTotal;
+        var pct = total ? Math.min(100, Math.floor(done * 100 / total)) : 0;
+        emit({
+          stage: 'download',
+          pct: pct,
+          bytes: vBytes + aBytes,
+          text: 'Скачиваем MP4: ' + done + ' из ' + total + ' сегментов · ' + fmtBytes(vBytes + aBytes)
+        });
+      }
+      emitDownload(true);
+      await Promise.all([
+        downloadTrack(dir, 'video.ts', vSeg, function (done, bytes) {
+          vDone = done; vBytes = bytes; emitDownload();
+        }, signal),
+        aTotal > 0 ? downloadTrack(dir, 'audio.ts', aSeg, function (done, bytes) {
+          aDone = done; aBytes = bytes; emitDownload();
+        }, signal) : Promise.resolve()
+      ]);
+      emitDownload(true);
+      if (signal && signal.aborted) throw abortError();
+
+      emit({ stage: 'mux', pct: 0, text: 'Собираем MP4: ' + (job.qualityLabel || '') + ' + ' + (job.audioLabel || 'озвучка') + '…' });
+      var mb = await import('./mediabunny.min.js');
+      var vFile = await (await dir.getFileHandle('video.ts')).getFile();
+      vin = new mb.Input({ source: new mb.BlobSource(vFile), formats: [mb.MPEG_TS] });
+      output = new mb.Output({
+        format: new mb.Mp4OutputFormat(),
+        target: new mb.StreamTarget(out.writable, { chunked: true, chunkSize: 4 * 1024 * 1024 })
+      });
+      var vConv = await mb.Conversion.init({ input: vin, output: output, audio: { discard: true }, composable: true });
+      var aConv = null;
+      if (aTotal > 0) {
+        var aFile = await (await dir.getFileHandle('audio.ts')).getFile();
+        ain = new mb.Input({ source: new mb.BlobSource(aFile), formats: [mb.MPEG_TS] });
+        aConv = await mb.Conversion.init({ input: ain, output: output, video: { discard: true }, composable: true });
+      }
+      if (!vConv.isValid || (aConv && !aConv.isValid)) {
+        throw new Error('Не удалось подготовить дорожки MP4 для сборки');
+      }
+      var vp = 0, ap = aConv ? 0 : 1, lastMuxEmit = 0;
+      function emitMux(force) {
+        var now = Date.now();
+        if (!force && now - lastMuxEmit < 300) return;
+        lastMuxEmit = now;
+        var pct = Math.min(99, Math.floor((vp + ap) * 50));
+        emit({ stage: 'mux', pct: pct, text: 'Собираем MP4… ' + pct + '%' });
+      }
+      vConv.onProgress = function (p) { vp = p; emitMux(); };
+      if (aConv) aConv.onProgress = function (p) { ap = p; emitMux(); };
+      await output.start();
+      var until = 10;
+      while (vConv.state !== 'done' || (aConv && aConv.state !== 'done')) {
+        if (signal && signal.aborted) throw abortError();
+        if (vConv.state !== 'done') await vConv.execute({ until: until });
+        if (aConv && aConv.state !== 'done') await aConv.execute({ until: until });
+        until += 10;
+      }
+      emit({ stage: 'mux', pct: 100, text: 'Завершаем файл…' });
+      await output.finalize();
+      output = null;
+      try { vin.dispose(); } catch (e) {}
+      try { if (ain) ain.dispose(); } catch (e) {}
+      vin = null; ain = null;
+      emit({ stage: 'save', pct: 100, text: 'Готово: ' + out.filename });
+      await clearTempDir(root);
+      if (out.mode === 'opfs') await finishOpfsOutput(out);
+      return { mode: out.mode, filename: out.filename };
+    } catch (e) {
+      if (output) {
+        try { await output.cancel(); } catch (ignored) {}
+        output = null;
+      } else if (out && out.writable) {
+        try { await out.writable.abort(); } catch (ignored) {}
+      }
+      if (out && out.mode === 'opfs' && out.handle) {
+        try { await root.removeEntry(OPFS_OUT); } catch (ignored) {}
+      }
+      try { vin && vin.dispose(); } catch (ignored) {}
+      try { ain && ain.dispose(); } catch (ignored) {}
+      await clearTempDir(root);
+      throw e;
+    }
+  }
+
   window.LiftDash = {
     parseMpd: parseMpd,
     parseOptions: parseOptions,
+    parseHlsMaster: parseHlsMaster,
+    parseHlsMedia: parseHlsMedia,
     pickOutput: pickOutput,
     run: run,
+    runHls: runHls,
     fmtBytes: fmtBytes
   };
 })();
