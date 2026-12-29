@@ -453,6 +453,7 @@
           var est = await navigator.storage.estimate();
           var need = ((rep.bandwidth + (audioSet.bandwidth || 0)) * parsed.duration / 8) * 0.95;
           if (Number(limits.video) > 0) need = Math.min(need, 150 * 1024 * 1024);
+          if (out && out.mode === 'opfs') need *= 2; // OPFS inputs + OPFS output when no file picker
           var left = (est.quota || 0) - (est.usage || 0);
           if (est.quota && need > left * 0.9) {
             var spaceErr = new Error('Недостаточно места в хранилище браузера для 1080p WebM: нужно ≈ ' + fmtBytes(need) + ', доступно ≈ ' + fmtBytes(Math.max(0, left)) + '. Освободите место и попробуйте снова');
