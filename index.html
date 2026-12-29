@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070b15">
+  <meta name="description" content="Lift Загрузчик — скачивание фильмов и сериалов с lift.ws (liftw.ws) в MP4 прямо в браузере.">
+  <title>Lift Загрузчик</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="bg-glow bg-glow-a"></div>
+<div class="bg-glow bg-glow-b"></div>
+
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3.5v10.5"/>
+          <path d="M7.8 10.2 12 14.4l4.2-4.2"/>
+          <path d="M5 19.5h14"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>Lift Загрузчик</h1>
+        <p>фильмы и сериалы с lift.ws · веб-версия</p>
+      </div>
+    </div>
+    <button class="icon-btn" id="openSiteBtn" type="button" aria-label="Открыть lift.ws" title="Открыть lift.ws">
+      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/>
+        <path d="M3.5 12h17"/>
+        <path d="M12 3c2.7 2.5 4 5.5 4 9s-1.3 6.5-4 9c-2.7-2.5-4-5.5-4-9s1.3-6.5 4-9Z"/>
+      </svg>
+    </button>
+  </header>
+
+  <section class="card link-card">
+    <div class="card-kicker">Ссылка на фильм или плеер</div>
+    <div class="input-wrap">
+      <input id="linkInput" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+             placeholder="https://liftw.ws/details.html?id=…" aria-label="Ссылка на фильм">
+      <button id="clearBtn" class="in-input clear" type="button" aria-label="Очистить" title="Очистить" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <path d="M6 6l12 12M18 6 6 18"/>
+        </svg>
+      </button>
+      <button id="pasteIconBtn" class="in-input paste" type="button" aria-label="Вставить из буфера" title="Вставить из буфера">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="8" y="3.5" width="8" height="3.5" rx="1.2"/>
+          <path d="M8 5H6.5A2.5 2.5 0 0 0 4 7.5v11A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5v-11A2.5 2.5 0 0 0 17.5 5H16"/>
+        </svg>
+      </button>
+    </div>
+    <div class="link-actions">
+      <button id="pasteBtn" class="btn ghost" type="button">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="8" y="3.5" width="8" height="3.5" rx="1.2"/>
+          <path d="M8 5H6.5A2.5 2.5 0 0 0 4 7.5v11A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5v-11A2.5 2.5 0 0 0 17.5 5H16"/>
+        </svg>
+        Вставить
+      </button>
+      <button id="resolveBtn" class="btn primary" type="button">
+        <span class="spinner" id="resolveSpinner" hidden></span>
+        <svg id="resolveIcon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v9"/>
+          <path d="M8 10l4 4 4-4"/>
+          <path d="M5 19h14"/>
+        </svg>
+        <span id="resolveLabel">Получить видео</span>
+      </button>
+    </div>
+    <p class="hint">Скопируйте ссылку на страницу фильма на lift.ws и вставьте сюда. Подойдут также ссылка embed-плеера, ID фильма или прямая ссылка MP4. Файл сохранит ваш браузер.</p>
+    <div id="errorBox" class="error-box" hidden>
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 8v5"/>
+        <path d="M12 16.5v.01"/>
+        <path d="M10.3 4.2 2.7 17.5A2 2 0 0 0 4.4 20.5h15.2a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0Z"/>
+      </svg>
+      <span id="errorText"></span>
+    </div>
+  </section>
+
+  <section id="resultCard" class="card result-card" hidden>
+    <div class="res-main">
+      <div class="poster-wrap">
+        <img id="resPoster" alt="" hidden>
+        <div id="resPosterFallback" class="poster-fallback">
+          <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="5" width="18" height="14" rx="3"/>
+            <path d="M10 9.2v5.6l5-2.8-5-2.8Z"/>
+          </svg>
+        </div>
+      </div>
+      <div class="res-info">
+        <div class="chips">
+          <span id="resType" class="chip accent">Фильм</span>
+          <span id="resQuality" class="chip" hidden></span>
+          <span id="resYear" class="chip" hidden></span>
+        </div>
+        <h2 id="resTitle" class="res-title"></h2>
+        <div id="resOriginal" class="res-original" hidden></div>
+        <p id="resDesc" class="res-desc" hidden></p>
+        <button id="descMore" class="text-btn" type="button" hidden>Читать далее</button>
+      </div>
+    </div>
+
+    <div id="seriesBox" class="series-box" hidden>
+      <div class="series-row">
+        <label for="seasonSelect" class="series-label">Сезон</label>
+        <div class="select-wrap">
+          <select id="seasonSelect" aria-label="Сезон"></select>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </div>
+      </div>
+      <div class="eps-head">
+        <span class="series-label">Серия</span>
+        <span id="epsMeta" class="eps-meta"></span>
+      </div>
+      <div id="episodesGrid" class="eps-grid"></div>
+    </div>
+
+    <div class="res-actions">
+      <button id="downloadBtn" class="btn primary big" type="button">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v10"/>
+          <path d="M7.5 10.5 12 15l4.5-4.5"/>
+          <path d="M5 19.5h14"/>
+        </svg>
+        <span id="downloadBtnLabel">Скачать · MP4</span>
+      </button>
+      <div class="res-foot">
+        <span id="resDuration" class="res-duration"></span>
+        <button id="resOpenSite" class="text-btn" type="button" hidden>Страница на сайте ›</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="downloads">
+    <div class="section-head">
+      <h2>История</h2>
+      <span id="dlCount" class="count" hidden>0</span>
+      <button id="clearHistoryBtn" class="text-btn clear-history" type="button" hidden>Очистить</button>
+    </div>
+    <p class="history-note">Браузер сохраняет файл в «Загрузки». Прогресс, пауза и готовое видео — в панели загрузок вашего браузера.</p>
+    <div id="downloadsList" class="dl-list"></div>
+    <div id="dlEmpty" class="empty">
+      <div class="empty-icon">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v10"/>
+          <path d="M7.5 10.5 12 15l4.5-4.5"/>
+          <path d="M5 19.5h14"/>
+        </svg>
+      </div>
+      <p class="empty-title">Здесь появится история</p>
+      <p class="empty-sub">После нажатия «Скачать» видео начнёт скачиваться в «Загрузки» браузера, а ссылка останется тут</p>
+    </div>
+  </section>
+
+  <div class="footer-note">
+    <div>Веб-версия · MP4 скачивает браузер · ссылки lift.ws</div>
+    <button id="installBtn" class="btn ghost install-btn" type="button" hidden>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 4v10"/>
+        <path d="M8 10l4 4 4-4"/>
+        <path d="M5 19h14"/>
+      </svg>
+      Установить приложение
+    </button>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
