@@ -684,3 +684,53 @@ button { cursor: pointer; }
   border-radius: 13px;
 }
 .footer-note .install-btn[hidden] { display: none; }
+
+/* ---------- download options (quality / audio) ---------- */
+.options-box {
+  margin-top: 13px;
+  padding: 12px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.032);
+  border: 1px solid var(--stroke);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.options-box[hidden] { display: none !important; }
+.opt-row { min-height: 40px; }
+.options-box .select-wrap {
+  flex: 0 1 230px;
+  min-width: 0;
+  width: 230px;
+  max-width: 64%;
+}
+.options-box select { text-overflow: ellipsis; }
+.opt-loading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 28px;
+  padding: 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.opt-loading[hidden] { display: none !important; }
+.spinner.small {
+  width: 14px; height: 14px;
+  flex: 0 0 14px;
+  border-width: 2px;
+}
+.limit-note {
+  margin-top: 7px;
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted-2);
+}
+
+.history-opts {
+  margin-top: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #b6c4db;
+}

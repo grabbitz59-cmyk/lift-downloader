@@ -1,5 +1,5 @@
 /* Lift Загрузчик — service worker: офлайн-оболочка, без перехвата API и видео */
-var CACHE = 'liftdl-web-v1';
+var CACHE = 'liftdl-web-v2';
 var CORE = [
   './',
   './index.html',

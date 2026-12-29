@@ -9,6 +9,13 @@
   var SECRET_RE_OLD = /a111fb4dc269d7\s*=\s*"([^"]+)"/;
   var TITLE_RE = /\btitle:\s*"((?:[^"\\]|\\.)*)"/;
   var DOWNLOAD_RE = /download:\s*"((?:[^"\\]|\\.)*)"/;
+  var HLS_RE = /\bhls:\s*"([^"]+)"/;
+  var AUDIO_NAMES_RE = /"names"\s*:\s*(\[[^\]]*\])/;
+  var VIDEO_KEY_RE = /-(v\d+)\.m3u8/;
+  var AUDIO_KEY_RE = /-(a\d+)\.m3u8/;
+  var RESOLUTION_RE = /RESOLUTION=(\d+)x(\d+)/;
+  var URI_ATTR_RE = /URI="([^"]+)"/;
+  var NAME_ATTR_RE = /NAME="([^"]+)"/;
   var MAX_HTML_BYTES = 4 * 1024 * 1024;
   var MAX_API_BYTES = 2 * 1024 * 1024;
 
@@ -110,6 +117,22 @@
     return found ? base + '?' + parts.join('&') : dl;
   }
 
+  function appendToken(url, secret) {
+    if (url == null) return '';
+    var u = String(url).trim().replace(/\\u0026/g, '&');
+    if (!u || !secret) return u;
+    return u + '&' + secret;
+  }
+
+  function parseAudioNamesFromEmbed(s) {
+    try {
+      var m = AUDIO_NAMES_RE.exec(s);
+      if (!m) return [];
+      var a = JSON.parse(m[1]);
+      return Array.isArray(a) ? a.map(function (x) { return String(x == null ? '' : x); }) : [];
+    } catch (e) { return []; }
+  }
+
   function extractBalanced(s, start) {
     var open = s.charAt(start);
     var close = open === '[' ? ']' : '}';
@@ -189,6 +212,10 @@
               label: episodeLabel(seasonStr, epNum),
               duration: Number(ep.duration) || 0,
               url: appendSecret(dl, secret),
+              hls: appendToken(ep.hls, secret),
+              audioNames: (ep.audio && Array.isArray(ep.audio.names))
+                ? ep.audio.names.map(function (x) { return String(x == null ? '' : x); })
+                : [],
               _n: parseNum(epNum, j + 1)
             });
           });
@@ -214,7 +241,14 @@
       if (dm) {
         var dl2 = decodeJs(dm[1]);
         if (dl2) {
-          return { ok: true, series: false, downloadUrl: appendSecret(dl2, secret), title: title };
+          var hm2 = HLS_RE.exec(s);
+          return {
+            ok: true, series: false,
+            downloadUrl: appendSecret(dl2, secret),
+            title: title,
+            hls: hm2 ? appendToken(decodeJs(hm2[1]), secret) : '',
+            audioNames: parseAudioNamesFromEmbed(s)
+          };
         }
       }
       return { ok: false, error: 'В плеере не найдена ссылка на скачивание видео' };
@@ -279,7 +313,9 @@
       description: '',
       pageUrl: id ? ('https://liftw.ws/details.html?id=' + id) : '',
       seasons: [],
-      downloadUrl: ''
+      downloadUrl: '',
+      hls: '',
+      audioNames: []
     };
     if (info) {
       out.title = str(info, 'name');
@@ -299,7 +335,7 @@
     return {
       ok: true, type: 'direct', id: '', title: t,
       originalTitle: '', year: '', quality: '', poster: '',
-      description: '', pageUrl: '', seasons: [], downloadUrl: url
+      description: '', pageUrl: '', seasons: [], downloadUrl: url, hls: '', audioNames: []
     };
   }
 
@@ -315,6 +351,70 @@
       return u.href;
     } catch (e) {
       return embedUrl;
+    }
+  }
+
+  async function fetchOptions(hlsUrl, audioNames) {
+    try {
+      if (!hlsUrl || !/^https:\/\//i.test(hlsUrl)) {
+        return { ok: false, qualities: [], audios: [] };
+      }
+      var host = new URL(hlsUrl).hostname.toLowerCase();
+      if (!(host === 'interkh.com' || /\.interkh\.com$/.test(host))) {
+        return { ok: false, qualities: [], audios: [] };
+      }
+      var h = await fetchText(hlsUrl, 1024 * 1024);
+      if (h.code !== 200 || !h.body) {
+        return { ok: false, qualities: [], audios: [], error: h.error || ('HTTP ' + h.code) };
+      }
+      var names = Array.isArray(audioNames) ? audioNames.map(function (x) { return String(x == null ? '' : x); }) : [];
+      var lines = h.body.split(/\r?\n/);
+      var videos = {};
+      var videoKeys = [];
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        if (line.indexOf('#EXT-X-STREAM-INF:') !== 0) continue;
+        var rm = RESOLUTION_RE.exec(line);
+        var j = i + 1;
+        while (j < lines.length && (lines[j].trim() === '' || lines[j].charAt(0) === '#')) j++;
+        if (j >= lines.length || !rm) { i = j; continue; }
+        var km = VIDEO_KEY_RE.exec(lines[j]);
+        if (km && !videos[km[1]]) {
+          videos[km[1]] = {
+            key: km[1], width: Number(rm[1]), height: Number(rm[2]), label: Number(rm[2]) + 'p'
+          };
+          videoKeys.push(km[1]);
+        }
+        i = j;
+      }
+      var audioKeys = [];
+      var mediaNames = {};
+      for (var k = 0; k < lines.length; k++) {
+        var ml = lines[k];
+        if (ml.indexOf('#EXT-X-MEDIA:') !== 0 || ml.indexOf('TYPE=AUDIO') === -1) continue;
+        var um = URI_ATTR_RE.exec(ml);
+        if (!um) continue;
+        var akm = AUDIO_KEY_RE.exec(um[1]);
+        if (!akm) continue;
+        var key = akm[1];
+        if (audioKeys.indexOf(key) === -1) audioKeys.push(key);
+        var nm = NAME_ATTR_RE.exec(ml);
+        if (nm && !mediaNames[key]) mediaNames[key] = nm[1];
+      }
+      var qualities = videoKeys.map(function (key) { return videos[key]; });
+      qualities.sort(function (a, b) {
+        if (b.height !== a.height) return b.height - a.height;
+        return b.width - a.width;
+      });
+      var audios = [];
+      audioKeys.forEach(function (key, idx) {
+        var label = names[idx] || mediaNames[key] || ('Озвучка ' + (idx + 1));
+        if (String(label).toLowerCase() === 'delete') return;
+        audios.push({ key: key, label: label });
+      });
+      return { ok: true, qualities: qualities, audios: audios };
+    } catch (e) {
+      return { ok: false, qualities: [], audios: [] };
     }
   }
 
@@ -373,9 +473,13 @@
       out.type = 'series';
       out.seasons = parsed.seasons;
       out.downloadUrl = '';
+      out.hls = '';
+      out.audioNames = [];
     } else {
       out.type = 'movie';
       out.downloadUrl = parsed.downloadUrl;
+      out.hls = parsed.hls || '';
+      out.audioNames = parsed.audioNames || [];
     }
     return out;
   }
@@ -451,6 +555,7 @@
 
   window.LiftResolver = {
     resolve: resolve,
+    fetchOptions: fetchOptions,
     parseEmbed: parseEmbed,
     appendSecret: appendSecret
   };
@@ -469,7 +574,12 @@
     seasonChoice: {},
     history: [],
     descExpanded: false,
-    toastTimer: null
+    toastTimer: null,
+    optionsCache: {},
+    optionsReqSeq: 0,
+    currentOptions: { qualities: [], audios: [] },
+    selQuality: '',
+    selAudio: ''
   };
   var resolveSeq = 0;
   var deferredPrompt = null;
@@ -588,6 +698,159 @@
     });
   }
 
+  /* ---------- quality / audio options ---------- */
+
+  function normalizeNames(arr) {
+    if (!Array.isArray(arr)) return [];
+    return arr.map(function (x) { return String(x == null ? '' : x); });
+  }
+
+  function demoOptions() {
+    if (demoState === 'series') {
+      return {
+        ok: true,
+        qualities: [
+          { key: 'v1', label: '720p', width: 1280, height: 720 },
+          { key: 'v2', label: '360p', width: 640, height: 360 }
+        ],
+        audios: [{ key: 'a1', label: 'Рус. Оригинальный' }]
+      };
+    }
+    return {
+      ok: true,
+      qualities: [
+        { key: 'v1', label: '720p', width: 1280, height: 720 },
+        { key: 'v2', label: '360p', width: 640, height: 360 }
+      ],
+      audios: [
+        { key: 'a1', label: 'Рус. Дублированный' },
+        { key: 'a2', label: 'Укр. Дубльований' },
+        { key: 'a3', label: 'Spanish Original' }
+      ]
+    };
+  }
+
+  function requestOptions(hlsUrl, audioNames) {
+    if (isDemo) return Promise.resolve(demoOptions());
+    return LiftResolver.fetchOptions(hlsUrl, audioNames).catch(function () {
+      return { ok: false, qualities: [], audios: [] };
+    });
+  }
+
+  function currentSource() {
+    var res = state.result;
+    if (!res) return null;
+    if (res.type === 'series') {
+      var ep = currentEpisode();
+      if (!ep) return null;
+      return { hls: ep.hls || '', audioNames: normalizeNames(ep.audioNames) };
+    }
+    if (res.type === 'movie') {
+      return { hls: res.hls || '', audioNames: normalizeNames(res.audioNames) };
+    }
+    return null;
+  }
+
+  function applyOptions(opts) {
+    var qualities = (opts && Array.isArray(opts.qualities)) ? opts.qualities.filter(function (q) { return q && q.key; }) : [];
+    var audios = (opts && Array.isArray(opts.audios)) ? opts.audios.filter(function (a) { return a && a.key; }) : [];
+    state.currentOptions = { qualities: qualities, audios: audios };
+    var box = $('optionsBox');
+    if (!qualities.length && !audios.length) {
+      box.hidden = true;
+      state.selQuality = '';
+      state.selAudio = '';
+      return;
+    }
+    box.hidden = false;
+    $('optLoading').hidden = true;
+    var qRow = $('qualityRow');
+    var aRow = $('audioRow');
+    if (qualities.length) {
+      qRow.hidden = false;
+      var qs = $('qualitySelect');
+      qs.innerHTML = '';
+      qualities.forEach(function (q) {
+        var o = document.createElement('option');
+        o.value = q.key;
+        o.textContent = q.label + (q.width && q.height ? ' · ' + q.width + '×' + q.height : '');
+        qs.appendChild(o);
+      });
+      state.selQuality = qualities[0].key;
+      qs.value = state.selQuality;
+    } else {
+      qRow.hidden = true;
+      state.selQuality = '';
+    }
+    if (audios.length) {
+      aRow.hidden = false;
+      var as = $('audioSelect');
+      as.innerHTML = '';
+      audios.forEach(function (a) {
+        var o = document.createElement('option');
+        o.value = a.key;
+        o.textContent = a.label || a.key;
+        as.appendChild(o);
+      });
+      state.selAudio = audios[0].key;
+      as.value = state.selAudio;
+    } else {
+      aRow.hidden = true;
+      state.selAudio = '';
+    }
+  }
+
+  function refreshOptions() {
+    var seq = ++state.optionsReqSeq;
+    state.selQuality = '';
+    state.selAudio = '';
+    state.currentOptions = { qualities: [], audios: [] };
+    var src = currentSource();
+    var box = $('optionsBox');
+    if (!src || !src.hls) {
+      box.hidden = true;
+      return;
+    }
+    var cached = state.optionsCache[src.hls];
+    if (cached) {
+      applyOptions(cached);
+      return;
+    }
+    box.hidden = false;
+    $('optLoading').hidden = false;
+    $('qualityRow').hidden = true;
+    $('audioRow').hidden = true;
+    requestOptions(src.hls, src.audioNames).then(function (opts) {
+      if (seq !== state.optionsReqSeq) return;
+      if (!opts || !opts.ok) {
+        box.hidden = true;
+        return;
+      }
+      state.optionsCache[src.hls] = opts;
+      applyOptions(opts);
+    });
+  }
+
+  function optionLabel(list, key) {
+    if (!key || !Array.isArray(list)) return '';
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].key === key) return list[i].label || '';
+    }
+    return '';
+  }
+
+  function applyDownloadOptions(url, videoKey, audioKey) {
+    if (!videoKey && !audioKey) return url;
+    try {
+      var u = new URL(url);
+      if (videoKey) u.searchParams.set('video', videoKey); else u.searchParams.delete('video');
+      if (audioKey) u.searchParams.set('audio', audioKey); else u.searchParams.delete('audio');
+      return u.href;
+    } catch (e) {
+      return url;
+    }
+  }
+
   /* ---------- result rendering ---------- */
 
   function setChip(el, text) {
@@ -601,6 +864,9 @@
     state.selectedSeasonIdx = 0;
     state.selectedEpIdx = 0;
     state.seasonChoice = {};
+    state.selQuality = '';
+    state.selAudio = '';
+    state.optionsReqSeq++;
 
     var typeLabel = data.type === 'series' ? 'Сериал' : (data.type === 'direct' ? 'Видео' : 'Фильм');
     setChip($('resType'), typeLabel);
@@ -658,6 +924,8 @@
     } else {
       seriesBox.hidden = true;
     }
+
+    refreshOptions();
 
     $('resOpenSite').hidden = !data.pageUrl;
     updateDownloadLabel();
@@ -720,6 +988,7 @@
         state.selectedEpIdx = idx;
         state.seasonChoice[state.selectedSeasonIdx] = idx;
         renderEpisodes();
+        refreshOptions();
       });
       grid.appendChild(b);
     });
@@ -757,6 +1026,7 @@
     state.selectedSeasonIdx = idx;
     state.selectedEpIdx = state.seasonChoice[idx] != null ? state.seasonChoice[idx] : 0;
     renderEpisodes();
+    refreshOptions();
   }
 
   /* ---------- browser download + history ---------- */
@@ -830,12 +1100,22 @@
       title = res.title + yearPart;
       fileBase = title;
     }
+    var qLabel = optionLabel(state.currentOptions.qualities, state.selQuality);
+    var aLabel = optionLabel(state.currentOptions.audios, state.selAudio);
+    url = applyDownloadOptions(url, state.selQuality, state.selAudio);
+    if (qLabel) {
+      fileBase = fileBase + ' [' + qLabel + ']';
+      title = title + ' · ' + qLabel;
+    }
+    if (aLabel) title = title + ' · ' + aLabel;
     var filename = sanitizeFilename(fileBase) + '.mp4';
 
     addHistory({
       id: 'h' + Date.now() + '_' + Math.floor(Math.random() * 100000),
       title: title,
       filename: filename,
+      quality: qLabel,
+      audio: aLabel,
       url: url,
       createdAt: Date.now()
     });
@@ -875,6 +1155,13 @@
         file.className = 'dl-file';
         file.textContent = d.filename;
         card.appendChild(file);
+      }
+
+      if (d.quality || d.audio) {
+        var optsLine = document.createElement('div');
+        optsLine.className = 'history-opts';
+        optsLine.textContent = [d.quality, d.audio].filter(Boolean).join(' · ');
+        card.appendChild(optsLine);
       }
 
       var when = document.createElement('div');
@@ -968,7 +1255,8 @@
       poster: DEMO_POSTER_MOVIE,
       description: 'Антонио — водитель скорой помощи, который после смерти жены остаётся один с двумя детьми. Однажды он случайно оказывается втянут в опасную историю, где чужие тайны становятся его собственными. Теперь ему предстоит решить, кому можно верить, и чем он готов пожертвовать ради семьи.',
       pageUrl: 'https://liftw.ws/details.html?id=95206',
-      downloadUrl: 'https://dl.showvid.ws/x-px?demo=1', seasons: []
+      downloadUrl: 'https://dl.showvid.ws/x-px?demo=1', seasons: [],
+      hls: 'https://demo.interkh.com/master.m3u8', audioNames: ['Рус. Дублированный', 'Укр. Дубльований', 'Spanish Original']
     };
   }
 
@@ -983,7 +1271,9 @@
           label: 'S' + pad2(s) + 'E' + pad2(e),
           title: 'Праздники (' + s + ' сезон) - ' + e + ' серия',
           duration: 1560 + (e % 4) * 95,
-          url: 'https://dl.showvid.ws/x-px?demo=' + s + '-' + e
+          url: 'https://dl.showvid.ws/x-px?demo=' + s + '-' + e,
+          hls: 'https://demo.interkh.com/master.m3u8',
+          audioNames: ['Рус. Оригинальный']
         });
       }
       seasons.push({ season: String(s), label: 'Сезон ' + s, episodes: eps });
@@ -996,7 +1286,8 @@
       poster: DEMO_POSTER_SERIES,
       description: 'Майские праздники с традиционными шашлыками на даче, куда две дочери приезжают со своими женихами. Их ждёт ссора во время подготовки к застолью, неожиданные признания, конфликт менталитетов и даже стрельба, но семья Пыжовых всё равно соберётся вместе.',
       pageUrl: 'https://liftw.ws/details.html?id=69653',
-      downloadUrl: '', seasons: seasons
+      downloadUrl: '', seasons: seasons,
+      hls: '', audioNames: []
     };
   }
 
@@ -1005,12 +1296,12 @@
     var now = Date.now();
     if (demoState === 'series') {
       return [
-        { id: 'dh1', title: 'Праздники (2023) — S04E18', filename: 'Праздники (2023) - S04E18.mp4', url: 'https://dl.showvid.ws/x-px?demo=1', createdAt: now - 4 * 60 * 1000 },
-        { id: 'dh2', title: 'Праздники (2023) — S04E17', filename: 'Праздники (2023) - S04E17.mp4', url: 'https://dl.showvid.ws/x-px?demo=2', createdAt: now - 26 * 60 * 60 * 1000 }
+        { id: 'dh1', title: 'Праздники (2023) — S04E18 · 720p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E18 [720p].mp4', quality: '720p', audio: 'Рус. Оригинальный', url: 'https://dl.showvid.ws/x-px?demo=1', createdAt: now - 4 * 60 * 1000 },
+        { id: 'dh2', title: 'Праздники (2023) — S04E17 · 360p · Рус. Оригинальный', filename: 'Праздники (2023) - S04E17 [360p].mp4', quality: '360p', audio: 'Рус. Оригинальный', url: 'https://dl.showvid.ws/x-px?demo=2', createdAt: now - 26 * 60 * 60 * 1000 }
       ];
     }
     return [
-      { id: 'dh1', title: 'От чужого имени (2026)', filename: 'От чужого имени (2026).mp4', url: 'https://dl.showvid.ws/x-px?demo=1', createdAt: now - 8 * 60 * 1000 }
+      { id: 'dh1', title: 'От чужого имени (2026) · 720p · Рус. Дублированный', filename: 'От чужого имени (2026) [720p].mp4', quality: '720p', audio: 'Рус. Дублированный', url: 'https://dl.showvid.ws/x-px?demo=1', createdAt: now - 8 * 60 * 1000 }
     ];
   }
 
@@ -1054,6 +1345,8 @@
       window.open('https://liftw.ws/', '_blank', 'noopener');
     });
     $('descMore').addEventListener('click', toggleDesc);
+    $('qualitySelect').addEventListener('change', function () { state.selQuality = $('qualitySelect').value; });
+    $('audioSelect').addEventListener('change', function () { state.selAudio = $('audioSelect').value; });
     $('seasonSelect').addEventListener('change', onSeasonChange);
     $('downloadBtn').addEventListener('click', onDownloadClick);
     $('resOpenSite').addEventListener('click', function () {

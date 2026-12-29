@@ -129,6 +129,31 @@
       <div id="episodesGrid" class="eps-grid"></div>
     </div>
 
+    <div id="optionsBox" class="options-box" hidden>
+      <div id="optLoading" class="opt-loading">
+        <span class="spinner small"></span>
+        <span id="optLoadingText">Загружаем качества и озвучки…</span>
+      </div>
+      <div id="qualityRow" class="series-row opt-row" hidden>
+        <label for="qualitySelect" class="series-label">Качество</label>
+        <div class="select-wrap">
+          <select id="qualitySelect" aria-label="Качество"></select>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </div>
+      </div>
+      <div id="audioRow" class="series-row opt-row" hidden>
+        <label for="audioSelect" class="series-label">Озвучка</label>
+        <div class="select-wrap">
+          <select id="audioSelect" aria-label="Озвучка"></select>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m6 9 6 6 6-6"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+
     <div class="res-actions">
       <button id="downloadBtn" class="btn primary big" type="button">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -142,6 +167,7 @@
         <span id="resDuration" class="res-duration"></span>
         <button id="resOpenSite" class="text-btn" type="button" hidden>Страница на сайте ›</button>
       </div>
+      <div class="limit-note">Сервис Lift разрешает не более 4 скачиваний в день</div>
     </div>
   </section>
 
