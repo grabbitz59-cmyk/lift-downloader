@@ -1,5 +1,5 @@
 /* Lift Загрузчик — service worker: офлайн-оболочка, без перехвата API и видео */
-var CACHE = 'liftdl-web-v4';
+var CACHE = 'liftdl-web-v5';
 var CORE = [
   './',
   './index.html',
@@ -50,4 +50,8 @@ self.addEventListener('fetch', function (event) {
       });
     })
   );
+});
+
+self.addEventListener('message', function (event) {
+  if (event.data === 'SKIP_WAITING') self.skipWaiting();
 });

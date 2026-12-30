@@ -4,7 +4,7 @@
 
   var OPFS_TMP = 'liftdl_tmp';
   var OPFS_OUT = 'liftdl_output.webm';
-  var CONCURRENCY = 6;
+  var CONCURRENCY = 8;
   var MAX_RETRIES = 4;
 
   function fmtBytes(b) {
@@ -242,7 +242,9 @@
       if (/av01/.test(rep.codecs)) codec = 'av1';
       else if (/vp09|vp9/.test(rep.codecs)) codec = 'vp9';
       var estimate = 0;
+      var videoBytes = 0;
       if (parsed.duration > 0 && rep.bandwidth > 0) {
+        videoBytes = Math.round(rep.bandwidth * parsed.duration / 8);
         estimate = Math.round((rep.bandwidth + audioBandwidth) * parsed.duration / 8);
       }
       qualities.push({
@@ -254,7 +256,9 @@
         height: rep.height,
         format: 'webm',
         codec: codec,
-        sizeEstimate: estimate
+        sizeEstimate: estimate,
+        videoBytes: videoBytes,
+        duration: parsed.duration || 0
       });
     });
     qualities.sort(function (a, b) { return b.height - a.height; });
@@ -264,7 +268,8 @@
       if (String(label).toLowerCase() === 'delete') return;
       audios.push({ index: i, label: label });
     });
-    return { ok: true, qualities: qualities, audios: audios, duration: parsed.duration };
+    var audioBitrates = parsed.audioSets.map(function (s) { return s.bandwidth || 0; });
+    return { ok: true, qualities: qualities, audios: audios, duration: parsed.duration, audioBitrates: audioBitrates };
   }
 
   /* ------------------------------------------------------------ networking */
@@ -321,46 +326,195 @@
     return await navigator.storage.getDirectory();
   }
 
-  async function clearTempDir(root) {
-    try { await root.removeEntry(OPFS_TMP, { recursive: true }); } catch (e) { /* ignore */ }
+  function jobTmpName(jobId) {
+    return OPFS_TMP + (jobId ? '_' + jobId : '');
   }
 
-  async function downloadTrack(dir, fileName, segInfo, onPart, signal) {
-    var fileHandle = await dir.getFileHandle(fileName, { create: true });
-    var writable = await fileHandle.createWritable();
+  async function removeDirQuiet(root, name) {
+    try { await root.removeEntry(name, { recursive: true }); } catch (e) { /* ignore */ }
+  }
+
+  async function cleanupJob(jobId) {
+    try {
+      var root = await getRoot();
+      await removeDirQuiet(root, jobTmpName(jobId));
+      try { await root.removeEntry(OPFS_OUT + '_' + (jobId || 'default')); } catch (e) {}
+    } catch (e) {}
+  }
+
+  async function cleanupStale(activeIds) {
+    try {
+      var root = await getRoot();
+      var keep = {};
+      (activeIds || []).forEach(function (id) { if (id) keep[id] = true; });
+      var toRemove = [];
+      if (typeof root.entries === 'function') {
+        for await (var entry of root.entries()) {
+          var name = entry[0];
+          if (name.indexOf(OPFS_TMP + '_') === 0) {
+            var jobId = name.slice(OPFS_TMP.length + 1);
+            if (jobId && keep[jobId]) continue;
+            toRemove.push([name, true]);
+          } else if (name.indexOf(OPFS_OUT) === 0) {
+            toRemove.push([name, true]);
+          }
+        }
+      }
+      for (var i = 0; i < toRemove.length; i++) {
+        await removeDirQuiet(root, toRemove[i][0]);
+      }
+    } catch (e) {}
+  }
+
+  function ensureTrackProgress(progress, key) {
+    if (!progress) return { done: 0, bytes: 0, checkpoints: [] };
+    var t = progress[key];
+    if (!t || typeof t !== 'object') {
+      t = { done: 0, bytes: 0, checkpoints: [] };
+      progress[key] = t;
+    }
+    if (!Array.isArray(t.checkpoints)) t.checkpoints = [];
+    return t;
+  }
+
+  /**
+   * Downloads [init?] + segment URLs sequentially into an OPFS file using a pipelined
+   * window of CONCURRENCY fetches. Supports resume: trackProg keeps the last checkpoints
+   * [partsDone, bytesWritten]; on start we pick the newest checkpoint that fits into the
+   * existing file, truncate to it and continue from the next part.
+   */
+  async function downloadTrack(dir, fileName, segInfo, trackProg, onPart, signal) {
     var parts = [];
     if (segInfo.initUrl) parts.push(segInfo.initUrl);
     for (var i = 0; i < segInfo.urls.length; i++) parts.push(segInfo.urls[i]);
-    var done = 0;
-    var bytes = 0;
+    var total = parts.length;
+    if (!trackProg) trackProg = { done: 0, bytes: 0, checkpoints: [] };
+    if (!Array.isArray(trackProg.checkpoints)) trackProg.checkpoints = [];
+
+    var existingHandle = null;
+    var actualSize = 0;
     try {
-      for (var start = 0; start < parts.length; start += CONCURRENCY) {
+      existingHandle = await dir.getFileHandle(fileName);
+      var existingFile = await existingHandle.getFile();
+      actualSize = existingFile.size;
+    } catch (e) {
+      existingHandle = null;
+      actualSize = 0;
+    }
+
+    var checkpoints = trackProg.checkpoints;
+    var done = 0, bytes = 0, cpIndex = -1;
+    for (var ci = checkpoints.length - 1; ci >= 0; ci--) {
+      var cp = checkpoints[ci];
+      if (cp && cp[0] >= 0 && cp[0] <= total && cp[1] <= actualSize) {
+        done = cp[0];
+        bytes = cp[1];
+        cpIndex = ci;
+        break;
+      }
+    }
+    if (done === total && total > 0) {
+      trackProg.done = done;
+      trackProg.bytes = bytes;
+      if (onPart) onPart(done, bytes, true);
+      return { parts: total, bytes: bytes, resumed: true };
+    }
+
+    var fileHandle;
+    var writable;
+    if (existingHandle && done > 0) {
+      fileHandle = existingHandle;
+      writable = await fileHandle.createWritable({ keepExistingData: true });
+      await writable.truncate(bytes);
+      await writable.seek(bytes);
+      trackProg.checkpoints = checkpoints.slice(0, cpIndex + 1);
+    } else {
+      fileHandle = await dir.getFileHandle(fileName, { create: true });
+      writable = await fileHandle.createWritable();
+      done = 0;
+      bytes = 0;
+      trackProg.checkpoints = [[0, 0]];
+    }
+    trackProg.done = done;
+    trackProg.bytes = bytes;
+    var resumedFrom = done;
+    if (onPart) onPart(done, bytes, true);
+
+    var nextFetch = done;
+    var nextWrite = done;
+    var buffers = new Map();
+    var inflight = new Set();
+    var error = null;
+
+    function launch() {
+      while (!error && nextFetch < total && inflight.size < CONCURRENCY) {
+        (function (idx) {
+          var p = fetchBuffer(parts[idx], signal).then(function (buf) {
+            buffers.set(idx, buf);
+          }).catch(function (e) {
+            if (!error) error = e;
+          }).then(function () {
+            inflight.delete(p);
+            launch();
+          });
+          inflight.add(p);
+        })(nextFetch++);
+      }
+    }
+    launch();
+
+    try {
+      while (nextWrite < total) {
         if (signal && signal.aborted) throw abortError();
-        var batch = [];
-        for (var j = start; j < Math.min(start + CONCURRENCY, parts.length); j++) {
-          batch.push(fetchBuffer(parts[j], signal));
-        }
-        var buffers = await Promise.all(batch);
-        for (var k = 0; k < buffers.length; k++) {
-          if (signal && signal.aborted) throw abortError();
-          var u8 = new Uint8Array(buffers[k]);
+        if (buffers.has(nextWrite)) {
+          var buf = buffers.get(nextWrite);
+          buffers.delete(nextWrite);
+          var u8 = new Uint8Array(buf);
           await writable.write(u8);
-          done += 1;
+          nextWrite++;
+          done = nextWrite;
           bytes += u8.byteLength;
-          buffers[k] = null;
-          if (onPart) onPart(done, bytes);
+          trackProg.done = done;
+          trackProg.bytes = bytes;
+          trackProg.checkpoints.push([done, bytes]);
+          if (trackProg.checkpoints.length > 96) {
+            trackProg.checkpoints.splice(0, trackProg.checkpoints.length - 96);
+          }
+          if (onPart) onPart(done, bytes, false);
+          launch();
+          continue;
         }
+        if (error) throw error;
+        if (inflight.size === 0) throw new Error('Не удалось получить сегмент');
+        await Promise.race(Array.from(inflight));
       }
       await writable.close();
-      return { parts: done, bytes: bytes };
+      return { parts: nextWrite, bytes: bytes, resumed: resumedFrom > 0 };
     } catch (e) {
-      try { await writable.abort(); } catch (ignored) {}
-      try { await dir.removeEntry(fileName); } catch (ignored) {}
+      // Close (not abort) so the already downloaded prefix stays on disk for resume.
+      try { await writable.close(); } catch (ignored) {}
       throw e;
     }
   }
 
   /* ------------------------------------------------------------ output */
+
+  async function pickDirectory() {
+    if (typeof window.__liftTestPickDirectory === 'function') {
+      return await window.__liftTestPickDirectory();
+    }
+    if (typeof window.showDirectoryPicker !== 'function') return null;
+    try {
+      return await window.showDirectoryPicker({ id: 'liftdl', mode: 'readwrite', startIn: 'downloads' });
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        var err = new Error('Выбор папки отменён');
+        err.userAborted = true;
+        throw err;
+      }
+      throw e;
+    }
+  }
 
   async function pickOutput(filename) {
     if (typeof window.__liftOpenOutputWritable === 'function') {
@@ -424,9 +578,12 @@
     var vin = null;
     var ain = null;
 
+    var tmpName = jobTmpName(job.jobId);
     try {
-      await clearTempDir(root);
-      var dir = await root.getDirectoryHandle(OPFS_TMP, { create: true });
+      var dir = await root.getDirectoryHandle(tmpName, { create: true });
+      var progress = job.progress || (job.progress = {});
+      var vProg = ensureTrackProgress(progress, 'video');
+      var aProg = ensureTrackProgress(progress, 'audio');
 
       emit({ stage: 'prepare', pct: 0, text: 'Читаем DASH-манифест…' });
       var mpdText = await fetchMpdText(job.dashUrl, signal);
@@ -434,6 +591,14 @@
 
       var rep = null;
       parsed.videoReps.forEach(function (r) { if (String(r.id) === String(job.repId)) rep = r; });
+      if (rep && job.height && Number(rep.height) !== Number(job.height)) {
+        var altRep = null;
+        parsed.videoReps.forEach(function (r) { if (!altRep && Number(r.height) === Number(job.height)) altRep = r; });
+        if (altRep) rep = altRep;
+      }
+      if (!rep && job.height) {
+        parsed.videoReps.forEach(function (r) { if (!rep && Number(r.height) === Number(job.height)) rep = r; });
+      }
       if (!rep) throw new Error('В DASH-манифесте не найдено выбранное качество');
       var audioIdx = Number(job.audioIndex) || 0;
       if (audioIdx < 0 || audioIdx >= parsed.audioSets.length) audioIdx = 0;
@@ -467,7 +632,11 @@
 
       var vTotal = (vSeg.initUrl ? 1 : 0) + vSeg.urls.length;
       var aTotal = (aSeg.initUrl ? 1 : 0) + aSeg.urls.length;
-      var vDone = 0, aDone = 0, vBytes = 0, aBytes = 0, lastEmit = 0;
+      var expectedBytes = (parsed.duration > 0 && rep.bandwidth > 0)
+        ? Math.round((rep.bandwidth + (audioSet.bandwidth || 0)) * parsed.duration / 8) : 0;
+      var vDone = Number(vProg.done) || 0, aDone = Number(aProg.done) || 0;
+      var vBytes = Number(vProg.bytes) || 0, aBytes = Number(aProg.bytes) || 0;
+      var lastEmit = 0;
       function emitDownload(force) {
         var now = Date.now();
         if (!force && now - lastEmit < 250) return;
@@ -479,15 +648,16 @@
           stage: 'download',
           pct: pct,
           bytes: vBytes + aBytes,
-          text: 'Скачиваем 1080p: ' + done + ' из ' + total + ' сегментов · ' + fmtBytes(vBytes + aBytes)
+          expectedBytes: expectedBytes,
+          text: 'Скачиваем WebM: ' + done + ' из ' + total + ' сегментов · ' + fmtBytes(vBytes + aBytes)
         });
       }
       emitDownload(true);
       await Promise.all([
-        downloadTrack(dir, 'video.webm', vSeg, function (done, bytes) {
+        downloadTrack(dir, 'video.webm', vSeg, vProg, function (done, bytes) {
           vDone = done; vBytes = bytes; emitDownload();
         }, signal),
-        downloadTrack(dir, 'audio.webm', aSeg, function (done, bytes) {
+        downloadTrack(dir, 'audio.webm', aSeg, aProg, function (done, bytes) {
           aDone = done; aBytes = bytes; emitDownload();
         }, signal)
       ]);
@@ -534,7 +704,7 @@
       try { ain.dispose(); } catch (e) {}
       vin = null; ain = null;
       emit({ stage: 'save', pct: 100, text: 'Готово: ' + out.filename });
-      await clearTempDir(root);
+      await removeDirQuiet(root, tmpName);
       if (out.mode === 'opfs') await finishOpfsOutput(out);
       return { mode: out.mode, filename: out.filename };
     } catch (e) {
@@ -549,7 +719,6 @@
       }
       try { vin && vin.dispose(); } catch (ignored) {}
       try { ain && ain.dispose(); } catch (ignored) {}
-      await clearTempDir(root);
       throw e;
     }
   }
@@ -643,16 +812,31 @@
     var vin = null;
     var ain = null;
 
+    var tmpName = jobTmpName(job.jobId);
     try {
-      await clearTempDir(root);
-      var dir = await root.getDirectoryHandle(OPFS_TMP, { create: true });
+      var dir = await root.getDirectoryHandle(tmpName, { create: true });
+      var progress = job.progress || (job.progress = {});
+      var vProg = ensureTrackProgress(progress, 'video');
+      var aProg = ensureTrackProgress(progress, 'audio');
 
       emit({ stage: 'prepare', pct: 0, text: 'Читаем HLS-плейлист…' });
       var masterText = await fetchMpdText(job.hlsUrl, signal);
       var master = parseHlsMaster(masterText, job.hlsUrl);
       var variant = null;
-      for (var i = 0; i < master.variants.length; i++) {
-        if (String(master.variants[i].key) === String(job.videoKey)) { variant = master.variants[i]; break; }
+      if (job.height > 0) {
+        for (var vi = 0; vi < master.variants.length; vi++) {
+          if (Number(master.variants[vi].height) === Number(job.height)) { variant = master.variants[vi]; break; }
+        }
+      }
+      if (!variant) {
+        for (var i = 0; i < master.variants.length; i++) {
+          if (String(master.variants[i].key) === String(job.videoKey)) { variant = master.variants[i]; break; }
+        }
+      }
+      if (!variant && master.variants.length) {
+        for (var vj = 0; vj < master.variants.length; vj++) {
+          if (!variant || master.variants[vj].height > variant.height) variant = master.variants[vj];
+        }
       }
       if (!variant) throw new Error('В HLS-плейлисте не найдено выбранное качество');
       var audio = null;
@@ -701,7 +885,11 @@
 
       var vTotal = vSeg.urls.length;
       var aTotal = aSeg.urls.length;
-      var vDone = 0, aDone = 0, vBytes = 0, aBytes = 0, lastEmit = 0;
+      var expectedBytes = (variant.bandwidth > 0 && vMedia.duration > 0)
+        ? Math.round(variant.bandwidth * Math.max(vMedia.duration, aMedia.duration) / 8) : 0;
+      var vDone = Number(vProg.done) || 0, aDone = Number(aProg.done) || 0;
+      var vBytes = Number(vProg.bytes) || 0, aBytes = Number(aProg.bytes) || 0;
+      var lastEmit = 0;
       function emitDownload(force) {
         var now = Date.now();
         if (!force && now - lastEmit < 250) return;
@@ -713,15 +901,16 @@
           stage: 'download',
           pct: pct,
           bytes: vBytes + aBytes,
+          expectedBytes: expectedBytes,
           text: 'Скачиваем MP4: ' + done + ' из ' + total + ' сегментов · ' + fmtBytes(vBytes + aBytes)
         });
       }
       emitDownload(true);
       await Promise.all([
-        downloadTrack(dir, 'video.ts', vSeg, function (done, bytes) {
+        downloadTrack(dir, 'video.ts', vSeg, vProg, function (done, bytes) {
           vDone = done; vBytes = bytes; emitDownload();
         }, signal),
-        aTotal > 0 ? downloadTrack(dir, 'audio.ts', aSeg, function (done, bytes) {
+        aTotal > 0 ? downloadTrack(dir, 'audio.ts', aSeg, aProg, function (done, bytes) {
           aDone = done; aBytes = bytes; emitDownload();
         }, signal) : Promise.resolve()
       ]);
@@ -771,7 +960,7 @@
       try { if (ain) ain.dispose(); } catch (e) {}
       vin = null; ain = null;
       emit({ stage: 'save', pct: 100, text: 'Готово: ' + out.filename });
-      await clearTempDir(root);
+      await removeDirQuiet(root, tmpName);
       if (out.mode === 'opfs') await finishOpfsOutput(out);
       return { mode: out.mode, filename: out.filename };
     } catch (e) {
@@ -786,7 +975,6 @@
       }
       try { vin && vin.dispose(); } catch (ignored) {}
       try { ain && ain.dispose(); } catch (ignored) {}
-      await clearTempDir(root);
       throw e;
     }
   }
@@ -799,6 +987,9 @@
     pickOutput: pickOutput,
     run: run,
     runHls: runHls,
+    cleanupJob: cleanupJob,
+    cleanupStale: cleanupStale,
+    pickDirectory: pickDirectory,
     fmtBytes: fmtBytes
   };
 })();

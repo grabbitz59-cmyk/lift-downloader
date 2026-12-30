@@ -440,7 +440,10 @@
           var dopts = window.LiftDash.parseOptions(results[1].body, names, dashUrl);
           if (dopts && dopts.ok) {
             dash = dopts;
-            (dash.qualities || []).forEach(function (q) { q.manifest = 'dash'; });
+            (dash.qualities || []).forEach(function (q) {
+              q.manifest = 'dash';
+              q.key = 'dash:dash:' + q.repId;
+            });
           }
         } catch (e) { /* DASH unavailable: keep HLS */ }
       }
@@ -450,7 +453,10 @@
           var daopts = window.LiftDash.parseOptions(results[2].body, names, dashaUrl);
           if (daopts && daopts.ok) {
             dasha = daopts;
-            (dasha.qualities || []).forEach(function (q) { q.manifest = 'dasha'; });
+            (dasha.qualities || []).forEach(function (q) {
+              q.manifest = 'dasha';
+              q.key = 'dash:dasha:' + q.repId;
+            });
           }
         } catch (e) { /* DASH AV1 unavailable */ }
       }
@@ -458,17 +464,21 @@
       var dashaAll = dasha.qualities || [];
       var dashHigh = dashAll.filter(function (q) { return q.height >= 1080; });
       var dashaHigh = dashaAll.filter(function (q) { return q.height >= 1080; });
-      var chosenDash;
-      if (dashHigh.length) chosenDash = dashHigh;
-      else if (dashaHigh.length) chosenDash = dashaHigh;
-      else if (dashAll.length) chosenDash = dashAll.slice();
-      else chosenDash = dashaAll.slice();
+      var chosenDash = [];
+      if (dashHigh.length) chosenDash = chosenDash.concat(dashHigh);
+      if (dashaHigh.length) chosenDash = chosenDash.concat(dashaHigh);
+      if (!chosenDash.length) {
+        if (dashAll.length) chosenDash = chosenDash.concat(dashAll);
+        else chosenDash = chosenDash.concat(dashaAll);
+      }
       var qualities = chosenDash.slice();
       (hls.qualities || []).forEach(function (q) { qualities.push(q); });
       if (!qualities.length) {
         (dash.qualities || []).concat(dasha.qualities || []).forEach(function (q) { qualities.push(q); });
       }
       if (!qualities.length) return { ok: false, qualities: [], audios: [] };
+      var sizeSource = dashAll.length ? dash : dasha;
+      var audioBitrates = (sizeSource && sizeSource.audioBitrates) ? sizeSource.audioBitrates : [];
 
       var audioSource = (hls.audios || []).length ? hls : ((dash.audios || []).length ? dash : dasha);
       var count = Math.max((hls.audios || []).length, (dash.audios || []).length, (dasha.audios || []).length, names.length);
@@ -486,7 +496,7 @@
         audios.push({ index: i, label: label });
         hlsAudioKeys[i] = hlsA ? hlsA.key : '';
       }
-      return { ok: true, qualities: qualities, audios: audios, hlsAudioKeys: hlsAudioKeys };
+      return { ok: true, qualities: qualities, audios: audios, hlsAudioKeys: hlsAudioKeys, audioBitrates: audioBitrates };
     } catch (e) {
       return { ok: false, qualities: [], audios: [] };
     }
@@ -643,6 +653,7 @@
   var isDemo = /[?&]demo=1/.test(location.search);
   var demoState = (location.search.match(/[?&]state=([a-z]+)/) || [])[1] || 'movie';
   var HISTORY_KEY = 'liftdl_web_history_v1';
+  var QUEUE_KEY = 'liftdl_queue_v1';
 
   var state = {
     resolving: false,
@@ -662,8 +673,11 @@
   };
   var resolveSeq = 0;
   var deferredPrompt = null;
-  var dashJob = { active: false, controller: null };
+  var dashJob = { active: false, controller: null, entry: null, pauseRequested: false, cancelRequested: false };
   var wakeLock = null;
+  var queue = [];
+  var dirHandle = null;
+  var jobSpeedState = { lastBytes: 0, lastTime: 0, speed: 0, expectedBytes: 0 };
 
   async function acquireWakeLock() {
     try {
@@ -803,15 +817,18 @@
     var audios = demoState === 'series'
       ? [{ index: 0, label: 'Рус. Оригинальный' }]
       : [{ index: 0, label: 'Рус. Дублированный' }, { index: 1, label: 'Укр. Дубльований' }, { index: 2, label: 'Spanish Original' }];
+    var bitrates = demoState === 'series' ? [125000] : [111580, 125942, 152824];
     return {
       ok: true,
       qualities: [
-        { mode: 'dash', key: 'dash:5', repId: '5', label: '1080p', width: 1920, height: 1080, format: 'webm', sizeEstimate: 6300000000 },
+        { mode: 'dash', manifest: 'dash', key: 'dash:dash:5', repId: '5', label: '1080p', width: 1920, height: 1080, format: 'webm', codec: 'vp9', videoBytes: 6150000000, duration: 7728, sizeEstimate: 6300000000 },
+        { mode: 'dash', manifest: 'dasha', key: 'dash:dasha:5', repId: '5', label: '1080p', width: 1920, height: 1080, format: 'webm', codec: 'av1', videoBytes: 4300000000, duration: 7728, sizeEstimate: 4440000000 },
         { mode: 'hls', key: 'v1', label: '720p', width: 1280, height: 720, format: 'mp4' },
         { mode: 'hls', key: 'v2', label: '360p', width: 640, height: 360, format: 'mp4' }
       ],
       audios: audios,
-      hlsAudioKeys: audios.map(function (a, i) { return 'a' + (i + 1); })
+      hlsAudioKeys: audios.map(function (a, i) { return 'a' + (i + 1); }),
+      audioBitrates: bitrates
     };
   }
 
@@ -836,18 +853,40 @@
     return null;
   }
 
+  function estimateQualityBytes(q) {
+    if (q.videoBytes && q.duration) {
+      var idx = selectedAudioIndex();
+      var bitrates = (state.currentOptions && state.currentOptions.audioBitrates) || [];
+      var aBps = Number(bitrates[idx]);
+      if (!(aBps > 0)) aBps = Number(bitrates[0]) || 0;
+      return Math.round(q.videoBytes + aBps * q.duration / 8);
+    }
+    return q.sizeEstimate || 0;
+  }
+
   function qualityOptionText(q) {
     if (q.format === 'webm') {
-      return q.label + ' · WebM' + (q.codec === 'av1' ? ' (AV1)' : '') + (q.sizeEstimate ? ' · ~' + fmtBytes(q.sizeEstimate) : '');
+      var est = estimateQualityBytes(q);
+      return q.label + ' · WebM' + (q.codec === 'av1' ? ' (AV1)' : '') + (est ? ' · ~' + fmtBytes(est) : '');
     }
     return q.label + ' · MP4';
+  }
+
+  function refreshQualityLabels() {
+    var qs = $('qualitySelect');
+    if (!qs) return;
+    var list = (state.currentOptions && state.currentOptions.qualities) || [];
+    for (var i = 0; i < list.length && i < qs.options.length; i++) {
+      qs.options[i].textContent = qualityOptionText(list[i]);
+    }
   }
 
   function applyOptions(opts) {
     var qualities = (opts && Array.isArray(opts.qualities)) ? opts.qualities.filter(function (q) { return q && q.key; }) : [];
     var audios = (opts && Array.isArray(opts.audios)) ? opts.audios.filter(function (a) { return a && a.index != null; }) : [];
     var hlsAudioKeys = (opts && Array.isArray(opts.hlsAudioKeys)) ? opts.hlsAudioKeys : [];
-    state.currentOptions = { qualities: qualities, audios: audios, hlsAudioKeys: hlsAudioKeys };
+    var audioBitrates = (opts && Array.isArray(opts.audioBitrates)) ? opts.audioBitrates : [];
+    state.currentOptions = { qualities: qualities, audios: audios, hlsAudioKeys: hlsAudioKeys, audioBitrates: audioBitrates };
     var box = $('optionsBox');
     if (!qualities.length && !audios.length) {
       box.hidden = true;
@@ -891,6 +930,7 @@
       aRow.hidden = true;
       state.selAudio = '';
     }
+    refreshQualityLabels();
     if (state.pendingSelect) {
       if (state.pendingSelect.audio != null) {
         var wantA = Number(state.pendingSelect.audio);
@@ -1006,11 +1046,176 @@
     }
   }
 
-  /* ---------- 1080p WebM job UI ---------- */
+  /* ---------- local build jobs: queue, pause/resume, progress ---------- */
+
+  function newJobId() {
+    return 'j' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+  }
+
+  function normalizeProgress(p) {
+    if (!p || typeof p !== 'object') p = {};
+    ['video', 'audio'].forEach(function (k) {
+      if (!p[k] || typeof p[k] !== 'object') p[k] = { done: 0, bytes: 0, checkpoints: [] };
+      if (!Array.isArray(p[k].checkpoints)) p[k].checkpoints = [];
+      p[k].done = Number(p[k].done) || 0;
+      p[k].bytes = Number(p[k].bytes) || 0;
+    });
+    return p;
+  }
+
+  function loadQueue() {
+    try {
+      var raw = localStorage.getItem(QUEUE_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(arr)) arr = [];
+      queue = arr.filter(function (e) {
+        return e && e.id && e.params && e.params.filename && (e.kind === 'dash' || e.kind === 'hls');
+      }).map(function (e) {
+        e.progress = normalizeProgress(e.progress);
+        if (e.status === 'running') e.status = 'paused';
+        if (['queued', 'paused', 'error'].indexOf(e.status) === -1) e.status = 'paused';
+        e.error = e.error || '';
+        return e;
+      });
+    } catch (e) { queue = []; }
+  }
+
+  function saveQueue() {
+    try { localStorage.setItem(QUEUE_KEY, JSON.stringify(queue)); } catch (e) {}
+  }
+
+  var queueSaveTimer = null;
+  function scheduleSaveQueue() {
+    if (queueSaveTimer) return;
+    queueSaveTimer = setTimeout(function () { queueSaveTimer = null; saveQueue(); }, 700);
+  }
+
+  function queueEntryById(id) {
+    for (var i = 0; i < queue.length; i++) if (queue[i].id === id) return queue[i];
+    return null;
+  }
+
+  async function dropQueueEntry(id) {
+    queue = queue.filter(function (x) { return x.id !== id; });
+    saveQueue();
+    renderQueue();
+    if (window.LiftDash && LiftDash.cleanupJob) {
+      try { await LiftDash.cleanupJob(id); } catch (e) {}
+    }
+  }
+
+  function entryDownloadedBytes(entry) {
+    var p = entry.progress || {};
+    return ((p.video && Number(p.video.bytes)) || 0) + ((p.audio && Number(p.audio.bytes)) || 0);
+  }
+
+  function renderQueue() {
+    var section = $('queueSection');
+    if (!section) return;
+    var visible = queue.filter(function (e) { return e.status !== 'running'; });
+    section.hidden = visible.length === 0;
+    $('queueCount').hidden = visible.length === 0;
+    $('queueCount').textContent = String(visible.length);
+    var list = $('queueList');
+    list.innerHTML = '';
+    visible.forEach(function (entry) {
+      var card = document.createElement('div');
+      card.className = 'dl-card';
+      var top = document.createElement('div');
+      top.className = 'dl-top';
+      var title = document.createElement('div');
+      title.className = 'dl-title';
+      title.textContent = entry.params.title || entry.params.filename;
+      var st = document.createElement('span');
+      st.className = 'dl-status st-' + (entry.status === 'queued' ? 'queued' : entry.status);
+      st.textContent = entry.status === 'queued' ? 'В очереди' : (entry.status === 'paused' ? 'Пауза' : (entry.status === 'error' ? 'Ошибка' : entry.status));
+      top.appendChild(title);
+      top.appendChild(st);
+      card.appendChild(top);
+      var file = document.createElement('div');
+      file.className = 'dl-file';
+      file.textContent = entry.params.filename;
+      card.appendChild(file);
+      var bytes = entryDownloadedBytes(entry);
+      var meta = document.createElement('div');
+      meta.className = 'dl-meta' + (entry.status === 'error' ? ' error-text' : '');
+      if (entry.status === 'error') meta.textContent = entry.error || 'Ошибка сборки — можно повторить';
+      else if (entry.status === 'paused') meta.textContent = (bytes > 0 ? 'Скачано ' + fmtBytes(bytes) + ' · ' : '') + 'на паузе — можно продолжить с того же места';
+      else meta.textContent = 'Ожидает своей очереди';
+      card.appendChild(meta);
+      var actions = document.createElement('div');
+      actions.className = 'dl-actions';
+      var go = document.createElement('button');
+      go.type = 'button';
+      go.className = 'dl-btn solid';
+      go.textContent = entry.status === 'paused' ? 'Продолжить' : (entry.status === 'error' ? 'Повторить' : 'Запустить');
+      go.addEventListener('click', function () { resumeQueueEntry(entry.id); });
+      actions.appendChild(go);
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'dl-btn danger';
+      del.textContent = 'Удалить';
+      del.addEventListener('click', function () { dropQueueEntry(entry.id); });
+      actions.appendChild(del);
+      card.appendChild(actions);
+      list.appendChild(card);
+    });
+  }
+
+  /* ----- IDB storage for the chosen directory handle ----- */
+
+  function idbOpen() {
+    return new Promise(function (resolve, reject) {
+      try {
+        var req = indexedDB.open('liftdl', 1);
+        req.onupgradeneeded = function () {
+          if (!req.result.objectStoreNames.contains('kv')) req.result.createObjectStore('kv');
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error); };
+      } catch (e) { reject(e); }
+    });
+  }
+
+  async function idbSet(key, val) {
+    try {
+      var db = await idbOpen();
+      await new Promise(function (resolve, reject) {
+        var tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put(val, key);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+        tx.onabort = function () { reject(tx.error); };
+      });
+      try { db.close(); } catch (e) {}
+    } catch (e) {}
+  }
+
+  async function idbGet(key) {
+    try {
+      var db = await idbOpen();
+      var val = await new Promise(function (resolve, reject) {
+        var req = db.transaction('kv', 'readonly').objectStore('kv').get(key);
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { reject(req.error); };
+      });
+      try { db.close(); } catch (e) {}
+      return val == null ? null : val;
+    } catch (e) { return null; }
+  }
+
+  /* ----- job progress UI ----- */
+
+  function fmtSpeed(bps) {
+    if (!bps || bps <= 0) return '';
+    var kb = bps / 1024;
+    if (kb < 1024) return Math.round(kb) + ' КБ/с';
+    return (kb / 1024).toFixed(1).replace('.', ',') + ' МБ/с';
+  }
 
   function showJobBox(title, text) {
     $('jobBox').hidden = false;
-    $('jobTitle').textContent = title || '1080p WebM';
+    $('jobTitle').textContent = title || 'Сборка';
     $('jobPct').textContent = '0%';
     $('jobFill').style.width = '0%';
     var bar = $('jobFill').parentNode;
@@ -1018,7 +1223,9 @@
     $('jobMeta').textContent = text || '';
     $('jobMeta').classList.remove('error-text');
     $('jobCancel').hidden = false;
+    $('jobPause').hidden = false;
     $('jobClose').hidden = true;
+    jobSpeedState = { lastBytes: 0, lastTime: Date.now(), speed: 0, expectedBytes: 0 };
     try { $('jobBox').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (e) {}
   }
 
@@ -1027,12 +1234,34 @@
     var pct = Math.max(0, Math.min(100, Number(ev.pct) || 0));
     $('jobPct').textContent = pct + '%';
     $('jobFill').style.width = pct + '%';
-    if (ev.text) $('jobMeta').textContent = ev.text;
     var bar = $('jobFill').parentNode;
     if (bar) {
       if (ev.stage === 'prepare' || (ev.stage === 'download' && pct === 0)) bar.classList.add('indeterminate');
       else bar.classList.remove('indeterminate');
     }
+    var text = ev.text || '';
+    if (typeof ev.bytes === 'number' && ev.stage === 'download') {
+      var now = Date.now();
+      if (ev.expectedBytes) jobSpeedState.expectedBytes = ev.expectedBytes;
+      var dt = (now - jobSpeedState.lastTime) / 1000;
+      if (dt >= 0.35) {
+        var inst = (ev.bytes - jobSpeedState.lastBytes) / dt;
+        if (inst >= 0) jobSpeedState.speed = jobSpeedState.speed > 0 ? (jobSpeedState.speed * 0.55 + inst * 0.45) : inst;
+        jobSpeedState.lastBytes = ev.bytes;
+        jobSpeedState.lastTime = now;
+      }
+      var expected = jobSpeedState.expectedBytes;
+      var parts = [fmtBytes(ev.bytes) + (expected && expected > ev.bytes ? ' из ~' + fmtBytes(expected) : '')];
+      if (jobSpeedState.speed > 1024) {
+        parts.push(fmtSpeed(jobSpeedState.speed));
+        if (expected && expected > ev.bytes) {
+          var eta = (expected - ev.bytes) / jobSpeedState.speed;
+          parts.push('осталось ~' + fmtDuration(eta));
+        }
+      }
+      if (parts.length > 1 || expected) text = parts.join(' · ');
+    }
+    $('jobMeta').textContent = text;
   }
 
   function finishJobBox() {
@@ -1041,6 +1270,7 @@
     var bar = $('jobFill').parentNode;
     if (bar) bar.classList.remove('indeterminate');
     $('jobMeta').textContent = 'Готово: файл сохранён';
+    $('jobPause').hidden = true;
     $('jobCancel').hidden = true;
     $('jobClose').hidden = false;
     setTimeout(function () { if (!dashJob.active && !$('jobBox').hidden) $('jobBox').hidden = true; }, 6000);
@@ -1048,6 +1278,133 @@
 
   function hideJobBox() {
     $('jobBox').hidden = true;
+  }
+
+  /* ----- queue runner ----- */
+
+  function historyItemFromEntry(entry) {
+    var p = entry.params;
+    var isHls = entry.kind === 'hls';
+    var item = {
+      id: 'h' + Date.now() + '_' + Math.floor(Math.random() * 100000),
+      title: p.title,
+      filename: p.filename,
+      quality: p.qualityLabel,
+      audio: p.audioLabel,
+      mode: isHls ? 'hls' : 'dash',
+      url: '',
+      createdAt: Date.now()
+    };
+    if (isHls) {
+      item.hlsUrl = p.hlsUrl;
+      item.videoKey = p.videoKey;
+      item.audioKey = p.audioKey || '';
+      item.height = p.height || 0;
+    } else {
+      item.dashUrl = p.dashUrl;
+      item.repId = p.repId;
+      item.audioIndex = p.audioIndex;
+      item.height = p.height || 0;
+      item.codec = p.codec || '';
+    }
+    return item;
+  }
+
+  async function runQueueEntry(entry, out) {
+    if (!window.LiftDash) return;
+    if (dashJob.active) {
+      try { if (out && out.writable) await out.writable.abort(); } catch (e) {}
+      showToast('Дождитесь завершения текущей сборки');
+      return;
+    }
+    var controller = new AbortController();
+    dashJob.active = true;
+    dashJob.controller = controller;
+    dashJob.pauseRequested = false;
+    dashJob.cancelRequested = false;
+    dashJob.entry = entry;
+    entry.status = 'running';
+    entry.error = '';
+    entry.updatedAt = Date.now();
+    saveQueue();
+    renderQueue();
+    hideError();
+    var isHls = entry.kind === 'hls';
+    var titleLabel = (entry.params.qualityLabel || (isHls ? 'MP4' : '1080p')) + (isHls ? ' MP4' : ' WebM');
+    showJobBox(titleLabel, 'Подготовка ' + (entry.params.qualityLabel || '') + '…');
+    try { await acquireWakeLock(); } catch (e) {}
+
+    try {
+      var common = {
+        jobId: entry.id,
+        progress: entry.progress,
+        qualityLabel: entry.params.qualityLabel,
+        audioLabel: entry.params.audioLabel,
+        signal: controller.signal,
+        onEvent: function (ev) {
+          updateJobBox(ev);
+          entry.updatedAt = Date.now();
+          scheduleSaveQueue();
+        }
+      };
+      if (isHls) {
+        common.hlsUrl = entry.params.hlsUrl;
+        common.videoKey = entry.params.videoKey;
+        common.audioKey = entry.params.audioKey;
+        common.height = entry.params.height || 0;
+        await LiftDash.runHls(common, out);
+      } else {
+        common.dashUrl = entry.params.dashUrl;
+        common.repId = entry.params.repId;
+        common.audioIndex = entry.params.audioIndex;
+        common.height = entry.params.height || 0;
+        common.codec = entry.params.codec || '';
+        await LiftDash.run(common, out);
+      }
+      dashJob.active = false;
+      dashJob.controller = null;
+      dashJob.entry = null;
+      await releaseWakeLock();
+      var wasDir = !!entry.useDir;
+      queue = queue.filter(function (x) { return x.id !== entry.id; });
+      saveQueue();
+      if (entry.params.addHistory !== false) addHistory(historyItemFromEntry(entry));
+      finishJobBox();
+      renderQueue();
+      showToast(out.mode === 'fs' ? 'Сохранено: ' + entry.params.filename : 'Файл передан в загрузки браузера');
+      if (wasDir) setTimeout(runNextQueuedDir, 80);
+    } catch (e) {
+      var paused = !!(e && e.name === 'AbortError' && dashJob.pauseRequested);
+      var canceled = !!(e && e.name === 'AbortError' && dashJob.cancelRequested);
+      dashJob.active = false;
+      dashJob.controller = null;
+      dashJob.entry = null;
+      await releaseWakeLock();
+      hideJobBox();
+      if (paused) {
+        entry.status = 'paused';
+        entry.updatedAt = Date.now();
+        saveQueue();
+        renderQueue();
+        showToast('Пауза — загрузку можно продолжить с того же места');
+      } else if (canceled) {
+        queue = queue.filter(function (x) { return x.id !== entry.id; });
+        if (entry.useDir) {
+          queue.forEach(function (x) { if (x.useDir && x.status === 'queued') x.status = 'paused'; });
+        }
+        saveQueue();
+        renderQueue();
+        try { await LiftDash.cleanupJob(entry.id); } catch (ignored) {}
+        showToast('Отменено');
+      } else {
+        entry.status = 'error';
+        entry.error = (e && e.message) ? e.message : 'Не удалось подготовить файл';
+        entry.updatedAt = Date.now();
+        saveQueue();
+        renderQueue();
+        showToast(entry.error);
+      }
+    }
   }
 
   async function startLocalJob(params) {
@@ -1059,83 +1416,201 @@
       showToast('Дождитесь завершения текущей сборки');
       return;
     }
+    var isHls = params.kind === 'hls';
+    var entry = {
+      id: newJobId(),
+      kind: isHls ? 'hls' : 'dash',
+      useDir: false,
+      status: 'queued',
+      params: {
+        hlsUrl: params.hlsUrl || '',
+        videoKey: params.videoKey || '',
+        audioKey: params.audioKey || '',
+        dashUrl: params.dashUrl || '',
+        repId: params.repId || '',
+        audioIndex: Number(params.audioIndex) || 0,
+        height: Number(params.height) || 0,
+        codec: params.codec || '',
+        format: params.format || (isHls ? 'mp4' : 'webm'),
+        qualityLabel: params.qualityLabel || '',
+        audioLabel: params.audioLabel || '',
+        filename: params.filename,
+        title: params.title
+      },
+      progress: normalizeProgress(null),
+      error: '',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    entry.params.addHistory = params.addHistory !== false;
+    queue.push(entry);
+    saveQueue();
+    renderQueue();
     var out;
     try {
-      out = await LiftDash.pickOutput(params.filename);
+      out = await LiftDash.pickOutput(entry.params.filename);
+    } catch (e) {
+      await dropQueueEntry(entry.id);
+      if (e && e.userAborted) { showToast('Сохранение отменено'); return; }
+      showToast('Не удалось выбрать файл: ' + ((e && e.message) || e));
+      return;
+    }
+    await runQueueEntry(entry, out);
+  }
+
+  async function ensureDirHandle() {
+    if (dirHandle) {
+      try {
+        var perm = (typeof dirHandle.queryPermission === 'function') ? await dirHandle.queryPermission({ mode: 'readwrite' }) : 'granted';
+        if (perm !== 'granted' && typeof dirHandle.requestPermission === 'function') perm = await dirHandle.requestPermission({ mode: 'readwrite' });
+        if (perm === 'granted') return dirHandle;
+      } catch (e) {}
+    }
+    try {
+      var saved = await idbGet('dir');
+      if (saved) {
+        var p2 = (typeof saved.queryPermission === 'function') ? await saved.queryPermission({ mode: 'readwrite' }) : 'granted';
+        if (p2 !== 'granted' && typeof saved.requestPermission === 'function') p2 = await saved.requestPermission({ mode: 'readwrite' });
+        if (p2 === 'granted') { dirHandle = saved; return dirHandle; }
+      }
+    } catch (e) {}
+    try {
+      var picked = await LiftDash.pickDirectory();
+      if (picked) { dirHandle = picked; idbSet('dir', picked); return dirHandle; }
+    } catch (e) {
+      if (e && e.userAborted) { showToast('Выбор папки отменён'); return null; }
+      showToast('Не удалось выбрать папку: ' + ((e && e.message) || e));
+      return null;
+    }
+    showToast('Браузер не поддерживает выбор папки — скачивайте серии по одной');
+    return null;
+  }
+
+  function runNextQueuedDir() {
+    if (dashJob.active) return;
+    var next = null;
+    for (var i = 0; i < queue.length; i++) {
+      if (queue[i].useDir && queue[i].status === 'queued') { next = queue[i]; break; }
+    }
+    if (!next) { renderQueue(); return; }
+    if (!dirHandle) {
+      queue.forEach(function (x) { if (x.useDir && x.status === 'queued') x.status = 'paused'; });
+      saveQueue();
+      renderQueue();
+      return;
+    }
+    (async function () {
+      var out;
+      try {
+        var fh = await dirHandle.getFileHandle(next.params.filename, { create: true });
+        var w = await fh.createWritable();
+        out = { writable: w, mode: 'fs', filename: next.params.filename };
+      } catch (e) {
+        next.status = 'error';
+        next.error = 'Не удалось открыть файл в выбранной папке: ' + ((e && e.message) || e);
+        saveQueue();
+        renderQueue();
+        return;
+      }
+      runQueueEntry(next, out);
+    })();
+  }
+
+  async function resumeQueueEntry(id) {
+    if (!window.LiftDash) { showToast('Сборка недоступна'); return; }
+    if (dashJob.active) { showToast('Дождитесь завершения текущей сборки'); return; }
+    var entry = queueEntryById(id);
+    if (!entry) return;
+    if (entry.useDir) {
+      var dh = await ensureDirHandle();
+      if (!dh) return;
+      entry.status = 'queued';
+      entry.error = '';
+      saveQueue();
+      renderQueue();
+      runNextQueuedDir();
+      return;
+    }
+    var out;
+    try {
+      out = await LiftDash.pickOutput(entry.params.filename);
     } catch (e) {
       if (e && e.userAborted) { showToast('Сохранение отменено'); return; }
       showToast('Не удалось выбрать файл: ' + ((e && e.message) || e));
       return;
     }
-    if (dashJob.active) {
-      try { if (out && out.writable) await out.writable.abort(); } catch (e) {}
-      showToast('Дождитесь завершения текущей сборки');
+    await runQueueEntry(entry, out);
+  }
+
+  async function startSeasonQueue() {
+    if (isDemo) { showToast('Демо-режим: очередь серий недоступна'); return; }
+    if (!window.LiftDash) { showToast('Сборка недоступна'); return; }
+    if (dashJob.active) { showToast('Дождитесь завершения текущей сборки'); return; }
+    if (queue.length > 0) { showToast('Сначала завершите или удалите незавершённые загрузки в очереди'); return; }
+    var res = state.result;
+    if (!res || res.type !== 'series') return;
+    var season = res.seasons && res.seasons[state.selectedSeasonIdx];
+    var eps = (season && season.episodes) || [];
+    if (!season || eps.length === 0) return;
+    var qOpt = selectedQualityOption();
+    if (!qOpt || (qOpt.mode !== 'dash' && qOpt.mode !== 'hls')) {
+      showToast('Для этого видео выбор качества недоступен');
       return;
     }
-    var isHls = params.kind === 'hls';
-    var controller = new AbortController();
-    dashJob.active = true;
-    dashJob.controller = controller;
-    hideError();
-    var titleLabel = (params.qualityLabel || (isHls ? 'MP4' : '1080p')) + (isHls ? ' MP4' : ' WebM');
-    showJobBox(titleLabel, 'Подготовка ' + (params.qualityLabel || '') + '…');
-    try { await acquireWakeLock(); } catch (e) {}
+    var aIdx = selectedAudioIndex();
+    var aLabel = audioLabelByIndex(aIdx);
+    var dir;
     try {
-      if (isHls) {
-        await LiftDash.runHls({
-          hlsUrl: params.hlsUrl,
-          videoKey: params.videoKey,
-          audioKey: params.audioKey,
-          qualityLabel: params.qualityLabel,
-          audioLabel: params.audioLabel,
-          signal: controller.signal,
-          onEvent: updateJobBox
-        }, out);
-      } else {
-        await LiftDash.run({
-          dashUrl: params.dashUrl,
-          repId: params.repId,
-          audioIndex: params.audioIndex,
-          audioLabel: params.audioLabel,
-          signal: controller.signal,
-          onEvent: updateJobBox
-        }, out);
-      }
-      dashJob.active = false;
-      dashJob.controller = null;
-      await releaseWakeLock();
-      if (params.addHistory) {
-        var item = {
-          id: 'h' + Date.now() + '_' + Math.floor(Math.random() * 100000),
-          title: params.title,
-          filename: params.filename,
-          quality: params.qualityLabel,
-          audio: params.audioLabel,
-          mode: isHls ? 'hls' : 'dash',
-          url: '',
-          createdAt: Date.now()
-        };
-        if (isHls) {
-          item.hlsUrl = params.hlsUrl;
-          item.videoKey = params.videoKey;
-          item.audioKey = params.audioKey || '';
-        } else {
-          item.dashUrl = params.dashUrl;
-          item.repId = params.repId;
-          item.audioIndex = params.audioIndex;
-        }
-        addHistory(item);
-      }
-      finishJobBox();
-      showToast(out.mode === 'fs' ? 'Сохранено: ' + params.filename : 'Файл передан в загрузки браузера');
+      dir = await LiftDash.pickDirectory();
     } catch (e) {
-      dashJob.active = false;
-      dashJob.controller = null;
-      await releaseWakeLock();
-      hideJobBox();
-      if (e && e.name === 'AbortError') showToast('Отменено');
-      else showToast((e && e.message) ? e.message : 'Не удалось подготовить файл');
+      if (e && e.userAborted) return;
+      showToast('Не удалось выбрать папку: ' + ((e && e.message) || e));
+      return;
     }
+    if (!dir) { showToast('Браузер не поддерживает выбор папки — скачивайте серии по одной'); return; }
+    dirHandle = dir;
+    idbSet('dir', dir);
+    var yearPart = res.year ? ' (' + res.year + ')' : '';
+    var isHls = qOpt.mode === 'hls';
+    var entries = [];
+    eps.forEach(function (ep) {
+      var code = ep.label || ('S' + pad2(season.season) + 'E' + pad2(ep.episode));
+      var fileBase = res.title + yearPart + ' - ' + code + ' [' + (qOpt.label || '') + ']';
+      var filename = sanitizeFilename(fileBase) + (isHls ? '.mp4' : '.webm');
+      var title = res.title + yearPart + ' — ' + code + (qOpt.label ? ' · ' + qOpt.label : '') + (aLabel ? ' · ' + aLabel : '');
+      var params = {
+        qualityLabel: qOpt.label || '',
+        audioLabel: aLabel,
+        filename: filename,
+        title: title,
+        format: isHls ? 'mp4' : 'webm',
+        height: Number(qOpt.height) || 0,
+        codec: qOpt.codec || ''
+      };
+      if (isHls) {
+        params.hlsUrl = ep.hls || '';
+        params.videoKey = qOpt.key;
+        params.audioKey = hlsAudioKeyFor(aIdx);
+        if (!params.hlsUrl) return;
+      } else {
+        var manifestField = qOpt.manifest === 'dasha' ? 'dasha' : 'dash';
+        params.dashUrl = ep[manifestField] || ep.dash || ep.dasha || '';
+        params.repId = qOpt.repId;
+        params.audioIndex = aIdx;
+        if (!params.dashUrl) return;
+      }
+      entries.push({
+        id: newJobId(), kind: isHls ? 'hls' : 'dash', useDir: true, status: 'queued',
+        params: params, progress: normalizeProgress(null), error: '',
+        createdAt: Date.now(), updatedAt: Date.now()
+      });
+    });
+    if (!entries.length) { showToast('Не удалось подготовить очередь серий'); return; }
+    queue = entries;
+    saveQueue();
+    renderQueue();
+    showToast('В очереди ' + entries.length + ' ' + plural(entries.length, ['серия', 'серии', 'серий']));
+    runNextQueuedDir();
   }
 
   /* ---------- result rendering ---------- */
@@ -1336,6 +1811,22 @@
     }
     $('downloadBtnLabel').textContent = label;
     $('resDuration').textContent = duration;
+    updateSeasonButton(q);
+  }
+
+  function updateSeasonButton(q) {
+    var btn = $('downloadSeasonBtn');
+    if (!btn) return;
+    var res = state.result;
+    if (!res || res.type !== 'series' || !q || (q.mode !== 'dash' && q.mode !== 'hls')) {
+      btn.hidden = true;
+      return;
+    }
+    var season = res.seasons && res.seasons[state.selectedSeasonIdx];
+    var eps = (season && season.episodes) || [];
+    if (!eps.length) { btn.hidden = true; return; }
+    btn.hidden = false;
+    btn.textContent = 'Скачать весь сезон (' + eps.length + ' ' + plural(eps.length, ['серия', 'серии', 'серий']) + ') · ' + (q.format === 'webm' ? 'WebM' : 'MP4');
   }
 
   function onSeasonChange() {
@@ -1440,6 +1931,9 @@
         dashUrl: manifestUrl,
         repId: qOpt.repId,
         audioIndex: aIdx,
+        height: qOpt.height || 0,
+        codec: qOpt.codec || '',
+        format: 'webm',
         qualityLabel: qLabel || '1080p',
         audioLabel: aLabel,
         filename: webmName,
@@ -1463,6 +1957,8 @@
         hlsUrl: srcH.hls,
         videoKey: qOpt.key,
         audioKey: hlsAudioKeyFor(aIdx),
+        height: qOpt.height || 0,
+        format: 'mp4',
         qualityLabel: qLabel || 'MP4',
         audioLabel: aLabel,
         filename: mp4Name,
@@ -1565,6 +2061,9 @@
             hlsUrl: d.hlsUrl,
             videoKey: d.videoKey,
             audioKey: d.audioKey || '',
+            height: d.height || 0,
+            codec: d.codec || '',
+            format: isHlsItem ? 'mp4' : 'webm',
             qualityLabel: d.quality || (isHlsItem ? 'MP4' : '1080p'),
             audioLabel: d.audio || '',
             filename: d.filename || (isHlsItem ? 'video.mp4' : 'video.webm'),
@@ -1714,9 +2213,168 @@
 
   /* ---------- init ---------- */
 
+  /* ---------- search & catalog at lift.ws ---------- */
+
+  var searchState = { tab: 'film', query: '', seq: 0 };
+  var waitingWorker = null;
+  var swReloadPending = false;
+
+  function isSerialItem(it) {
+    return Number(it.type) === 3 || !!it.serial_status;
+  }
+
+  function demoCatalog(tab) {
+    if (tab === 'serial') {
+      return [{ id: 69653, type: 3, name: 'Праздники', year: 2023, quality: 'FHD', serial_status: '4 сезон 18 серия', poster: DEMO_POSTER_SERIES, demoType: 'series' }];
+    }
+    return [{ id: 95206, type: 1, name: 'От чужого имени', year: 2026, quality: 'FHD', poster: DEMO_POSTER_MOVIE, demoType: 'movie' }];
+  }
+
+  async function fetchCatalog(type) {
+    if (isDemo) return demoCatalog(type);
+    var url = API_BASE + '/list?type=' + (type === 'serial' ? 'serial' : 'film') + '&last=true&limit=12';
+    var h = await fetchText(url, 2 * 1024 * 1024);
+    if (h.code !== 200 || !h.body) throw new Error(h.error || ('HTTP ' + h.code));
+    var data = JSON.parse(h.body);
+    return Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
+  }
+
+  async function fetchSearch(query) {
+    if (isDemo) {
+      var all = demoCatalog('film').concat(demoCatalog('serial'));
+      var ql = query.toLowerCase();
+      return all.filter(function (it) {
+        return it.name.toLowerCase().indexOf(ql) !== -1 && (searchState.tab === 'serial' ? isSerialItem(it) : !isSerialItem(it));
+      });
+    }
+    var url = API_BASE + '/search?q=' + encodeURIComponent(query);
+    var h = await fetchText(url, 2 * 1024 * 1024);
+    if (h.code !== 200 || !h.body) throw new Error(h.error || ('HTTP ' + h.code));
+    var data = JSON.parse(h.body);
+    var items = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
+    return items.filter(function (it) {
+      return searchState.tab === 'serial' ? isSerialItem(it) : !isSerialItem(it);
+    });
+  }
+
+  function openSearchItem(item) {
+    var id = item && item.id;
+    if (id == null) return;
+    $('linkInput').value = 'https://liftw.ws/details.html?id=' + encodeURIComponent(String(id));
+    $('clearBtn').hidden = false;
+    hideError();
+    if (isDemo) {
+      demoState = item.demoType === 'series' ? 'series' : 'movie';
+      try { $('linkInput').scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+    } else {
+      try { $('linkInput').scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+    }
+    doResolve();
+  }
+
+  function searchCard(item) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'search-item';
+    var poster = document.createElement('div');
+    poster.className = 'search-poster';
+    if (item.poster && /^https?:\/\//i.test(String(item.poster))) {
+      var img = document.createElement('img');
+      img.loading = 'lazy';
+      img.alt = '';
+      img.src = item.poster;
+      img.onerror = function () { img.remove(); };
+      poster.appendChild(img);
+    }
+    if (item.quality) {
+      var qb = document.createElement('span');
+      qb.className = 'qbadge';
+      qb.textContent = String(item.quality);
+      poster.appendChild(qb);
+    }
+    var name = document.createElement('div');
+    name.className = 'search-name';
+    name.textContent = item.name || 'Без названия';
+    var sub = document.createElement('div');
+    sub.className = 'search-sub';
+    sub.textContent = [item.year, item.serial_status].filter(Boolean).join(' · ');
+    btn.appendChild(poster);
+    btn.appendChild(name);
+    if (sub.textContent) btn.appendChild(sub);
+    btn.addEventListener('click', function () { openSearchItem(item); });
+    return btn;
+  }
+
+  function renderSearchSkeleton() {
+    var grid = $('searchResults');
+    grid.innerHTML = '';
+    for (var i = 0; i < 6; i++) {
+      var cell = document.createElement('div');
+      var sk = document.createElement('div');
+      sk.className = 'search-skeleton';
+      var sk2 = document.createElement('div');
+      sk2.className = 'search-skeleton-text';
+      cell.appendChild(sk);
+      cell.appendChild(sk2);
+      grid.appendChild(cell);
+    }
+    $('searchEmpty').hidden = true;
+    $('searchInfo').textContent = 'Загрузка…';
+  }
+
+  function renderSearchResults(items, info) {
+    var grid = $('searchResults');
+    grid.innerHTML = '';
+    items.slice(0, 12).forEach(function (it) { grid.appendChild(searchCard(it)); });
+    $('searchEmpty').hidden = items.length > 0;
+    if (items.length === 0) $('searchEmpty').textContent = 'Ничего не найдено';
+    $('searchInfo').textContent = info || '';
+  }
+
+  async function loadSearchResults(query) {
+    var seq = ++searchState.seq;
+    var q = (query || '').trim();
+    searchState.query = q;
+    renderSearchSkeleton();
+    try {
+      var items = q ? await fetchSearch(q) : await fetchCatalog(searchState.tab);
+      if (seq !== searchState.seq) return;
+      var info;
+      if (q) info = 'Найдено: ' + items.length;
+      else info = searchState.tab === 'film' ? 'Популярные фильмы' : 'Популярные сериалы';
+      renderSearchResults(items, info);
+    } catch (e) {
+      if (seq !== searchState.seq) return;
+      $('searchResults').innerHTML = '';
+      $('searchEmpty').hidden = false;
+      $('searchEmpty').textContent = 'Не удалось загрузить каталог: ' + ((e && e.message) || e);
+      $('searchInfo').textContent = '';
+    }
+  }
+
+  function doSearch() {
+    loadSearchResults($('searchInput').value);
+  }
+
+  function setSearchTab(tab) {
+    if (searchState.tab === tab) return;
+    searchState.tab = tab;
+    $('tabFilms').classList.toggle('active', tab === 'film');
+    $('tabSerials').classList.toggle('active', tab === 'serial');
+    $('tabFilms').setAttribute('aria-selected', tab === 'film' ? 'true' : 'false');
+    $('tabSerials').setAttribute('aria-selected', tab === 'serial' ? 'true' : 'false');
+    $('searchInput').value = '';
+    loadSearchResults('');
+  }
+
   function init() {
     loadHistory();
     renderHistory();
+    loadQueue();
+    renderQueue();
+    if (window.LiftDash && LiftDash.cleanupStale) {
+      try { LiftDash.cleanupStale(queue.map(function (e) { return e.id; })); } catch (e) {}
+    }
 
     $('resolveBtn').addEventListener('click', doResolve);
     $('pasteBtn').addEventListener('click', pasteFromClipboard);
@@ -1746,7 +2404,10 @@
       state.selQuality = $('qualitySelect').value;
       updateDownloadLabel();
     });
-    $('audioSelect').addEventListener('change', function () { state.selAudio = $('audioSelect').value; });
+    $('audioSelect').addEventListener('change', function () {
+      state.selAudio = $('audioSelect').value;
+      refreshQualityLabels();
+    });
     $('seasonSelect').addEventListener('change', onSeasonChange);
     $('downloadBtn').addEventListener('click', onDownloadClick);
     $('resOpenSite').addEventListener('click', function () {
@@ -1756,10 +2417,38 @@
       window.open(res.pageUrl, '_blank', 'noopener');
     });
     $('clearHistoryBtn').addEventListener('click', clearHistory);
+    $('jobPause').addEventListener('click', function () {
+      if (dashJob.active && dashJob.controller) {
+        dashJob.pauseRequested = true;
+        dashJob.controller.abort();
+      }
+    });
     $('jobCancel').addEventListener('click', function () {
-      if (dashJob.active && dashJob.controller) dashJob.controller.abort();
+      if (dashJob.active && dashJob.controller) {
+        dashJob.cancelRequested = true;
+        dashJob.controller.abort();
+      }
     });
     $('jobClose').addEventListener('click', hideJobBox);
+    $('downloadSeasonBtn').addEventListener('click', startSeasonQueue);
+    $('searchBtn').addEventListener('click', doSearch);
+    $('searchInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        doSearch();
+      }
+    });
+    $('searchInput').addEventListener('search', function () {
+      if (!$('searchInput').value) loadSearchResults('');
+    });
+    $('tabFilms').addEventListener('click', function () { setSearchTab('film'); });
+    $('tabSerials').addEventListener('click', function () { setSearchTab('serial'); });
+    $('updateBar').addEventListener('click', function () {
+      if (waitingWorker) {
+        swReloadPending = true;
+        waitingWorker.postMessage('SKIP_WAITING');
+      }
+    });
     $('installBtn').addEventListener('click', function () {
       if (!deferredPrompt) return;
       deferredPrompt.prompt();
@@ -1815,9 +2504,31 @@
       } catch (e) {}
     }
 
+    loadSearchResults('');
+
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js').catch(function () {});
+        navigator.serviceWorker.register('./sw.js').then(function (reg) {
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            waitingWorker = reg.waiting;
+            $('updateBar').hidden = false;
+          }
+          reg.addEventListener('updatefound', function () {
+            var nw = reg.installing;
+            if (!nw) return;
+            nw.addEventListener('statechange', function () {
+              if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+                waitingWorker = nw;
+                $('updateBar').hidden = false;
+              }
+            });
+          });
+        }).catch(function () {});
+        navigator.serviceWorker.addEventListener('controllerchange', function () {
+          if (!swReloadPending) return;
+          swReloadPending = false;
+          try { location.reload(); } catch (e) {}
+        });
       });
     }
   }

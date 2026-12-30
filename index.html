@@ -42,6 +42,21 @@
     </button>
   </header>
 
+  <section class="card search-card">
+    <div class="card-kicker">Поиск на lift.ws</div>
+    <div class="search-row">
+      <input id="searchInput" type="search" placeholder="Название фильма или сериала…" autocomplete="off" spellcheck="false" aria-label="Поиск по каталогу Lift">
+      <button id="searchBtn" class="btn primary search-btn" type="button">Найти</button>
+    </div>
+    <div class="search-tabs" role="tablist">
+      <button id="tabFilms" class="search-tab active" type="button" role="tab" aria-selected="true">Фильмы</button>
+      <button id="tabSerials" class="search-tab" type="button" role="tab" aria-selected="false">Сериалы</button>
+      <span id="searchInfo" class="search-info"></span>
+    </div>
+    <div id="searchResults" class="search-grid" aria-live="polite"></div>
+    <div id="searchEmpty" class="search-empty" hidden>Ничего не найдено</div>
+  </section>
+
   <section class="card link-card">
     <div class="card-kicker">Ссылка на фильм или плеер</div>
     <div class="input-wrap">
@@ -163,6 +178,7 @@
         </svg>
         <span id="downloadBtnLabel">Скачать · MP4</span>
       </button>
+      <button id="downloadSeasonBtn" class="btn ghost season-btn" type="button" hidden>Скачать сезон</button>
       <div class="res-foot">
         <span id="resDuration" class="res-duration"></span>
         <button id="resOpenSite" class="text-btn" type="button" hidden>Страница на сайте ›</button>
@@ -170,18 +186,28 @@
       <div class="limit-note">Без дневного лимита: MP4 (720p/360p) и 1080p WebM собираются прямо в браузере</div>
     </div>
 
-    <div id="jobBox" class="job-box" hidden>
-      <div class="job-top">
-        <span id="jobTitle" class="job-title">Подготовка 1080p…</span>
-        <span id="jobPct" class="job-pct">0%</span>
-      </div>
-      <div class="progress"><div id="jobFill" class="progress-fill"></div></div>
-      <div id="jobMeta" class="dl-meta"></div>
-      <div class="dl-actions">
-        <button id="jobCancel" class="dl-btn danger" type="button">Отменить</button>
-        <button id="jobClose" class="dl-btn" type="button" hidden>Скрыть</button>
-      </div>
+  </section>
+
+  <section id="jobBox" class="job-box standalone" hidden>
+    <div class="job-top">
+      <span id="jobTitle" class="job-title">Подготовка…</span>
+      <span id="jobPct" class="job-pct">0%</span>
     </div>
+    <div class="progress"><div id="jobFill" class="progress-fill"></div></div>
+    <div id="jobMeta" class="dl-meta"></div>
+    <div class="dl-actions">
+      <button id="jobPause" class="dl-btn" type="button">Пауза</button>
+      <button id="jobCancel" class="dl-btn danger" type="button">Отменить</button>
+      <button id="jobClose" class="dl-btn" type="button" hidden>Скрыть</button>
+    </div>
+  </section>
+
+  <section id="queueSection" class="queue-section" hidden>
+    <div class="section-head">
+      <h2>Очередь</h2>
+      <span id="queueCount" class="count" hidden>0</span>
+    </div>
+    <div id="queueList" class="dl-list"></div>
   </section>
 
   <section class="downloads">
@@ -218,6 +244,7 @@
   </div>
 </div>
 
+<button id="updateBar" class="update-bar" type="button" hidden>Доступна новая версия — нажмите, чтобы обновить</button>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script src="dash.js"></script>

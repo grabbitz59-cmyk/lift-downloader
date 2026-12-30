@@ -764,3 +764,119 @@ button { cursor: pointer; }
 .job-box .progress { margin-top: 9px; }
 .job-box .dl-meta { margin-top: 8px; }
 .job-box .dl-actions { margin-top: 10px; }
+
+/* ---------- search & catalog ---------- */
+.search-card { padding: 15px; margin-bottom: 13px; }
+.search-row { display: flex; gap: 9px; }
+.search-row input {
+  flex: 1;
+  min-width: 0;
+  height: 46px;
+  border-radius: 14px;
+  border: 1px solid var(--stroke-strong);
+  background: var(--card-2);
+  color: var(--text);
+  font-size: 15px;
+  padding: 0 13px;
+  outline: none;
+}
+.search-row input::placeholder { color: var(--muted-2); }
+.search-row input:focus { border-color: rgba(158, 89, 242, 0.75); box-shadow: 0 0 0 3px rgba(158, 89, 242, 0.16); }
+.search-btn { flex: 0 0 auto; height: 46px; padding: 0 16px; }
+.search-tabs { display: flex; align-items: center; gap: 8px; margin-top: 11px; }
+.search-tab {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.search-tab.active {
+  background: var(--grad-soft);
+  border-color: rgba(158, 89, 242, 0.4);
+  color: #fff;
+}
+.search-info { margin-left: auto; font-size: 11.5px; color: var(--muted-2); }
+.search-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.search-card .search-grid:empty { display: none; }
+.search-item {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.search-poster {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 12px;
+  overflow: hidden;
+  background: linear-gradient(160deg, #1a2a48, #151f36);
+  border: 1px solid var(--stroke);
+}
+.search-poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.search-poster .qbadge {
+  position: absolute;
+  left: 6px; top: 6px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  background: rgba(7, 11, 21, 0.78);
+  color: #dfe8ff;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+.search-name {
+  margin-top: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.search-sub { margin-top: 2px; font-size: 11px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-empty { margin-top: 11px; font-size: 12.5px; color: var(--muted-2); text-align: center; padding: 6px 0 2px; }
+.search-skeleton {
+  aspect-ratio: 2 / 3;
+  border-radius: 12px;
+  background: linear-gradient(100deg, rgba(255,255,255,.04) 30%, rgba(255,255,255,.09) 50%, rgba(255,255,255,.04) 70%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s linear infinite;
+}
+@keyframes shimmer { to { background-position: -200% 0; } }
+.search-skeleton-text { height: 11px; margin-top: 7px; border-radius: 5px; background: rgba(255,255,255,.06); }
+
+.season-btn { width: 100%; margin-top: 9px; height: 44px; font-size: 14px; }
+.queue-section { margin-top: 16px; }
+.job-box.standalone { margin-top: 13px; margin-bottom: 0; }
+.update-bar {
+  position: fixed;
+  left: 50%;
+  top: calc(10px + env(safe-area-inset-top, 0px));
+  transform: translateX(-50%);
+  z-index: 120;
+  max-width: 92vw;
+  padding: 10px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(158, 89, 242, 0.55);
+  background: rgba(44, 28, 82, 0.96);
+  color: #f1e9ff;
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.dl-status.st-queued { background: rgba(255, 255, 255, 0.07); color: #c2cfe6; }
+.job-box .dl-btn:disabled { opacity: 0.5; pointer-events: none; }
